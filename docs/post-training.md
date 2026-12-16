@@ -641,19 +641,27 @@ exported directory with the tools built for that format.
 
 ```sh
 klab weights quantize prefer --runs-dir work/runs --bits 8 --output work/quantized/prefer-int8
+klab weights quantize prefer --runs-dir work/runs --bits 8 --group-size 64 --output work/quantized/prefer-int8-g64
+klab eval prefer --runs-dir work/runs --quantized work/quantized/prefer-int8-g64
 klab weights quantize prefer --runs-dir work/runs --bits 4 --group-size 128 --output work/quantized/prefer-int4
 klab generate prefer --runs-dir work/runs --quantized work/quantized/prefer-int8 --prompt "Hello"
 klab chat prefer --runs-dir work/runs --quantized work/quantized/prefer-int8 --message "Hello"
 klab serve prefer --runs-dir work/runs --quantized work/quantized/prefer-int8
 ```
 
-Weight-only, symmetric quantization of a verified checkpoint (activations stay
-fp32):
+Weight-only, symmetric quantization of a verified checkpoint. Held-out scoring
+uses the run's scoring precision for activations in both conditions:
 
 | `--bits` | Scheme | Scale |
 | --- | --- | --- |
-| `8` | int8, codes in [-127, 127] | one per output channel |
+| `8` | int8, codes in [-127, 127] | one per output channel by default, or one per `--group-size` input columns, including a partial final group |
 | `4` | int4, codes in [-7, 7], two per byte | one per `--group-size` input columns (default 128; must divide every projection's input width) |
+
+Grouped INT8 starts from the BF16 forward weight view when the run scores in
+BF16: it rounds the saved weights to BF16 before deriving group scales and
+nearest-even codes. Its receipt names checkpoint projection storage,
+quantizer input dtype, and held-out scoring precision separately. Per-row
+INT8 and INT4 retain their original quantizer input behavior.
 
 Only the `nn.Linear` projections inside decoder blocks are quantized
 (attention and feed-forward, MoE experts included). Token embeddings, the output
@@ -667,8 +675,10 @@ scheme itself.
 
 `quantize` scores the source checkpoint and the quantized model on the run's
 validation split with the same evaluation settings (`evaluation.batch_size`,
-`evaluation.max_batches`, `training.seq_len`, on `--backend`, default `cpu`),
-and prints and records both losses, their difference (`loss_delta`, quantized
+`evaluation.max_batches`, `training.seq_len`, on `--backend`, default `cpu`).
+Accelerator scoring requires an explicit matching `--runtime ID` or
+`--runtime-profile PATH` alongside the selected `--backend`. The command
+prints and records both losses, their difference (`loss_delta`, quantized
 minus source) and the resident weight bytes. The output directory holds
 `quantized.safetensors` and a sealed `klab_quantized.json`: the source run,
 checkpoint and digest, the scheme, the quantized modules, the weight file's

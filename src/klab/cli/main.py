@@ -1236,6 +1236,15 @@ def _eval(args: argparse.Namespace) -> None:
         raise ValueError("--gradient-against requires --panel")
     if args.gradient_max_bytes is not None and args.gradient_against is None:
         raise ValueError("--gradient-max-bytes requires --gradient-against")
+    if args.quantized is not None and (
+        args.panel is not None
+        or args.decision_rollouts is not None
+        or args.policy_synthesis is not None
+        or args.tool_use
+    ):
+        raise ValueError(
+            "--quantized supports held-out loss, answers, ranking and decisions"
+        )
     if args.panel is not None:
         if not args.checkpoint or args.output is None:
             raise ValueError(
@@ -1298,6 +1307,7 @@ def _eval(args: argparse.Namespace) -> None:
             args.checkpoint,
             args.backend,
             authorization=args.runtime_authorization,
+            quantized=args.quantized,
             hash_training_state=False,
             hash_run_data=False,
         )
@@ -1363,6 +1373,7 @@ def _eval(args: argparse.Namespace) -> None:
             args.checkpoint,
             args.backend,
             authorization=args.runtime_authorization,
+            quantized=args.quantized,
             hash_training_state=False,
             hash_run_data=False,
         )
@@ -1412,6 +1423,7 @@ def _eval(args: argparse.Namespace) -> None:
         args.checkpoint,
         args.backend,
         authorization=args.runtime_authorization,
+        quantized=args.quantized,
     )
     if ranking is not None:
         result = score_ranking(loaded, *ranking)
@@ -1956,6 +1968,7 @@ def _weights_quantize(args: argparse.Namespace) -> None:
         group_size=args.group_size,
         checkpoint=args.checkpoint,
         backend=args.backend,
+        authorization=args.runtime_authorization,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
 
@@ -3082,18 +3095,20 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "quantize",
         help="Weight-only int8/int4 quantization with held-out loss vs the source",
         description=(
-            "Quantize the block projections of a verified checkpoint (int8 per "
-            "output channel, or int4 in groups), write a sealed artifact and "
+            "Quantize block projections (int8 per output channel or in groups, "
+            "or int4 in groups), write a sealed artifact and "
             "score the source and the quantized model on the run's validation "
             "split with the same settings. Load it with --quantized DIR in "
-            "generate, chat and serve."
+            "eval, generate, chat and serve."
         ),
     )
     weight_quantize.add_argument("run_id")
     weight_quantize.add_argument("--output", required=True, help="new directory")
     weight_quantize.add_argument("--bits", type=int, required=True, choices=(8, 4))
     weight_quantize.add_argument(
-        "--group-size", type=int, help="int4 input columns per scale (default 128)"
+        "--group-size",
+        type=int,
+        help="Input columns per scale (default int8: whole row; int4: 128)",
     )
     weight_quantize.add_argument(
         "--checkpoint", help="latest.json, best.json, or a generation path"
@@ -3105,6 +3120,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         choices=("cpu", "auto", "mps", "cuda", "rocm", "xpu"),
         help="Device for both held-out evaluations (default cpu)",
     )
+    quantize_runtime = weight_quantize.add_mutually_exclusive_group()
+    quantize_runtime.add_argument("--runtime-profile", type=Path)
+    quantize_runtime.add_argument("--runtime", metavar="ID")
     weight_quantize.set_defaults(handler=_weights_quantize)
     config = commands.add_parser("config")
     config_commands = config.add_subparsers(dest="config_command", required=True)
@@ -3576,6 +3594,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     evaluation.add_argument("--checkpoint")
     evaluation.add_argument(
+        "--quantized",
+        type=Path,
+        help="Verified weight-only artifact for this checkpoint",
+    )
+    evaluation.add_argument(
         "--engram-off",
         action="store_true",
         help="Bypass lexical Engram during a named PyTorch capability answer evaluation",
@@ -4021,6 +4044,9 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
     args.runtime_authorization = None
     args.runtime_profile_loaded = None
     is_submission = _is_config_submission(args)
+    is_weight_quantize = (
+        args.command == "weights" and args.weights_command == "quantize"
+    )
     is_legacy = args.command in {
         "try",
         "sweep",
@@ -4035,7 +4061,7 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
         "chat",
         "serve",
     }
-    if not (is_legacy or is_submission):
+    if not (is_legacy or is_submission or is_weight_quantize):
         return
     from klab.runtime_environments import profile_for_id
 
@@ -4120,6 +4146,7 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
             "chat",
             "serve",
         }
+        or is_weight_quantize
         else None
     )
     if backend_override is not None:

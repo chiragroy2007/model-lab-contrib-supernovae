@@ -1,8 +1,8 @@
 """Weight-only quantization of a verified checkpoint: int8 and 4-bit.
 
-Schemes (both symmetric, no zero point, weights only; activations stay fp32):
+Schemes (symmetric, no zero point; activation precision is unchanged):
 
-* ``int8``: one scale per output channel, ``q = round(w / s)`` in [-127, 127];
+* ``int8``: per output channel or per group, ``q = round(w / s)`` in [-127, 127];
 * ``int4``: one scale per group of ``group_size`` input columns of each output
   row, ``q`` in [-7, 7], two values packed per byte.
 
@@ -41,6 +41,8 @@ import torch
 from torch import nn
 
 from klab.lab_records import is_sealed, seal
+from klab.runtime import scoring_precision
+from klab.training.int8_weights import FixedInt8Grid
 from klab.training.manifest import sha256_file
 
 QUANTIZED_FORMAT = "klab-quantized-v1"
@@ -54,9 +56,18 @@ SCOPE = (
 
 def _scheme(bits: int, group_size: int | None) -> dict[str, Any]:
     if bits == 8:
-        if group_size is not None:
-            raise ValueError("int8 uses one scale per output channel: no group size")
-        return {"name": "int8", "bits": 8, "granularity": "per_output_channel"}
+        if group_size is None:
+            return {"name": "int8", "bits": 8, "granularity": "per_output_channel"}
+        if type(group_size) is not int or not 1 <= group_size <= 1024:
+            raise ValueError("int8 group size must be an integer within [1, 1024]")
+        return {
+            "name": "int8",
+            "bits": 8,
+            "granularity": "group",
+            "group_size": group_size,
+            "scale_policy": "absmax",
+            "rounding": "nearest_even",
+        }
     if bits == 4:
         size = 128 if group_size is None else group_size
         if size < 2 or size % 2:
@@ -70,11 +81,28 @@ def _scheme(bits: int, group_size: int | None) -> dict[str, Any]:
     raise ValueError("--bits must be 8 or 4")
 
 
-def quantize_weight(weight: torch.Tensor, scheme: Mapping[str, Any]) -> dict:
-    """Integer codes and fp32 scales of one 2-D weight under SCHEME."""
-    w = weight.detach().to(torch.float32).cpu()
+def quantize_weight(
+    weight: torch.Tensor,
+    scheme: Mapping[str, Any],
+    *,
+    source_dtype: torch.dtype = torch.float32,
+) -> dict:
+    """Integer codes and FP32 scales after rounding the named source view."""
+    w = weight.detach().to(device="cpu", dtype=source_dtype).float()
     out_features, in_features = w.shape
     if scheme["bits"] == 8:
+        if scheme["granularity"] == "group":
+            size = scheme["group_size"]
+            if not bool(torch.isfinite(w).all()):
+                raise ValueError("grouped int8 requires finite source weights")
+            if bool((w == 0).all()):
+                scale = torch.ones(out_features, (in_features + size - 1) // size, 1)
+                grid = FixedInt8Grid(scale, size, in_features)
+            else:
+                grid = FixedInt8Grid.from_initial_weights(
+                    w, group_size=size, headroom=1.0
+                )
+            return {"qweight": grid.quantize(w), "scale": grid.scales}
         scale = w.abs().amax(dim=1) / 127.0
         scale = torch.where(scale > 0, scale, torch.ones_like(scale))
         q = torch.round(w / scale[:, None]).clamp(-127, 127).to(torch.int8)
@@ -98,6 +126,10 @@ def dequantize(
     qweight: torch.Tensor, scale: torch.Tensor, scheme: Mapping[str, Any]
 ) -> torch.Tensor:
     if scheme["bits"] == 8:
+        if scheme["granularity"] == "group":
+            return FixedInt8Grid(
+                scale, scheme["group_size"], qweight.shape[1]
+            ).dequantize(qweight)
         return qweight.to(scale.dtype) * scale[:, None]
     low = (qweight & 0x0F).to(torch.int16) - 8
     high = (qweight >> 4).to(torch.int16) - 8
@@ -151,11 +183,16 @@ def quantizable(model: nn.Module) -> dict[str, nn.Linear]:
 
 
 def quantize_tensors(
-    model: nn.Module, scheme: Mapping[str, Any]
+    model: nn.Module,
+    scheme: Mapping[str, Any],
+    *,
+    source_dtype: torch.dtype = torch.float32,
 ) -> dict[str, torch.Tensor]:
     tensors = {}
     for name, module in quantizable(model).items():
-        for key, value in quantize_weight(module.weight, scheme).items():
+        for key, value in quantize_weight(
+            module.weight, scheme, source_dtype=source_dtype
+        ).items():
             tensors[f"{name}.{key}"] = value.contiguous()
     if not tensors:
         raise ValueError("this model has no block projections to quantize")
@@ -199,12 +236,32 @@ def apply_artifact(
             f"{source['checkpoint']}"
         )
     scheme = manifest["scheme"]
+    if not isinstance(scheme, dict) or scheme != _scheme(
+        scheme.get("bits"), scheme.get("group_size")
+    ):
+        raise ValueError("unknown quantized artifact scheme")
     tensors = load_file(str(Path(directory) / WEIGHTS))
     targets = quantizable(model)
     if sorted(targets) != manifest["modules"]:
         raise ValueError("quantized artifact modules differ from this model's")
+    expected_tensors = {
+        f"{name}.{kind}" for name in targets for kind in ("qweight", "scale")
+    }
+    if set(tensors) != expected_tensors:
+        raise ValueError("quantized artifact tensor inventory differs")
     for name, linear in targets.items():
         qweight, scale = tensors[f"{name}.qweight"], tensors[f"{name}.scale"]
+        if (
+            scheme["bits"] == 8
+            and scheme["granularity"] == "group"
+            and (
+                qweight.ndim != 2
+                or qweight.dtype != torch.int8
+                or bool((qweight == -128).any())
+                or not bool((torch.isfinite(scale) & (scale > 0)).all())
+            )
+        ):
+            raise ValueError(f"grouped int8 tensor values are invalid: {name}")
         restored = dequantize(qweight, scale, scheme)
         if restored.shape != linear.weight.shape:
             raise ValueError(f"quantized {name} has the wrong shape")
@@ -266,7 +323,14 @@ def quantize_run(
         raise ValueError("weight quantization needs the PyTorch engine (not MLX)")
     source_eval = loaded.evaluate()
     source_bytes = _weight_bytes(loaded.model)
-    tensors = quantize_tensors(loaded.model, scheme)
+    precision = scoring_precision(loaded.config)
+    grouped_int8 = scheme["bits"] == 8 and scheme["granularity"] == "group"
+    # A BF16 run's stored optimizer masters are FP32. A comparison with
+    # its BF16 forward view must round those weights before deriving scales.
+    quantizer_dtype = (
+        torch.bfloat16 if grouped_int8 and precision == "bf16" else torch.float32
+    )
+    tensors = quantize_tensors(loaded.model, scheme, source_dtype=quantizer_dtype)
     identity = loaded.identity
     output.parent.mkdir(parents=True, exist_ok=True)
     staged = Path(tempfile.mkdtemp(prefix=f".{output.name}.quant.", dir=output.parent))
@@ -280,6 +344,7 @@ def quantize_run(
             or loaded.config.training.micro_batch_size,
             "max_batches": loaded.config.evaluation.max_batches,
             "runtime": identity["runtime"],
+            "scoring_precision": precision,
         }
         manifest: dict[str, Any] = {
             "format": QUANTIZED_FORMAT,
@@ -298,6 +363,21 @@ def quantize_run(
             # Filled after the quantized model is scored from these files.
             "heldout": None,
         }
+        if grouped_int8:
+            manifest["source"].update(
+                {
+                    "projection_storage_dtype": (
+                        "int8"
+                        if "training_int8_weight_grid" in identity
+                        else "bfloat16"
+                        if loaded.config.runtime.master_weight_dtype == "bf16_sr"
+                        else "float32"
+                    ),
+                    "quantizer_source_dtype": str(quantizer_dtype).removeprefix(
+                        "torch."
+                    ),
+                }
+            )
         draft = staged / MANIFEST
         draft.write_text(json.dumps(seal(manifest), sort_keys=True), encoding="utf-8")
         # Score the quantized model through the same path inference uses.
