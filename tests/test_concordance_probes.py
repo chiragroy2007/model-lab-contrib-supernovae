@@ -1,0 +1,396 @@
+"""Gate 3 verification suite for sealed counterfactual concordance probes and Waymark gate."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel
+from tokenizers.trainers import BpeTrainer
+
+from klab.chat_template import resolve as resolve_chat_template
+from klab.config.models import AttentionConfig, ModelConfig, RuntimeConfig
+from klab.corpus.logic_compiler import compile_logic_corpus
+from klab.ir import (
+    Calc,
+    HaltClarify,
+    IrFormat,
+    OutOfScope,
+    check_zero_identity_lexicon,
+    render_canonical_egress,
+)
+from klab.model.transformer import DenseLM
+from klab.probes.concordance import (
+    _greedy_generate,
+    build_concordance_items,
+    evaluate_concordance_ir,
+    evaluate_waymark_gate,
+)
+
+
+def _tiny_transducer_tokenizer() -> Tokenizer:
+    tpl = resolve_chat_template("waymark_gate_v1")
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+    trainer = BpeTrainer(
+        vocab_size=320,
+        min_frequency=1,
+        initial_alphabet=ByteLevel.alphabet(),
+        special_tokens=[
+            "<pad>",
+            "<unk>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            *tpl.special_tokens,
+        ],
+    )
+    tok.train_from_iterator(
+        [
+            'OUT_OF_SCOPE("weather_forecast") ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+            "Result (thermal_telemetry): r0 = 12.5.",
+        ],
+        trainer=trainer,
+    )
+    return tok
+
+
+class _ScriptedTokenModel(torch.nn.Module):
+    """Deterministic stub emitting a scripted sequence of token IDs without <eos>."""
+
+    def __init__(self, vocab_size: int, emit_ids: list[int]) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(memory="none")
+        self.vocab_size = vocab_size
+        self.emit_ids = list(emit_ids)
+        self.calls = 0
+
+    def forward(self, input_ids: torch.Tensor, **_kwargs) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        logits = torch.full((bsz, seq_len, self.vocab_size), -10.0)
+        token = self.emit_ids[min(self.calls, len(self.emit_ids) - 1)]
+        self.calls += 1
+        logits[:, -1, token] = 10.0
+        return logits
+
+
+def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
+    items_a = build_concordance_items("heldout", eval_salt=0)
+    items_b = build_concordance_items("heldout", eval_salt=77)
+    assert len(items_a) == 16
+    assert len(items_b) == 16
+
+    ok_pairs = [
+        (a, b)
+        for a, b in zip(items_a, items_b, strict=True)
+        if a.gold_trace.status == "OK" and b.gold_trace.status == "OK"
+    ]
+    assert ok_pairs
+    # Re-seeding with a different salt must mutate counterfactual DB values.
+    assert any(a.gold_trace.outputs != b.gold_trace.outputs for a, b in ok_pairs)
+    for item in items_a:
+        assert item.leak_sentinel in item.prompt
+        # Context-wiped egress prompt must never contain the raw prompt or sentinel.
+        assert item.leak_sentinel not in item.egress_prompt
+        assert "<|ingress|>" not in item.egress_prompt
+
+    dev_items = build_concordance_items("dev")
+    final_items = build_concordance_items("final")
+
+    # Verify splits cover multiple Calc funcs and disjoint reserved abstention pools across
+    # dev (train pool), heldout (validation pool), and final (final-only pool).
+    heldout_funcs = {
+        op.func for it in items_a for op in it.gold_program.ops if isinstance(op, Calc)
+    }
+    assert len(heldout_funcs) >= 3
+
+    def oos_concepts(items) -> set[str]:
+        return {
+            op.unknown_concept
+            for it in items
+            for op in it.gold_program.ops
+            if isinstance(op, OutOfScope)
+        }
+
+    def missing_syms(items) -> set[str]:
+        return {
+            sym
+            for it in items
+            for op in it.gold_program.ops
+            if isinstance(op, HaltClarify)
+            for sym in op.missing
+        }
+
+    dev_oos, heldout_oos, final_oos = (
+        oos_concepts(dev_items),
+        oos_concepts(items_a),
+        oos_concepts(final_items),
+    )
+    assert dev_oos and heldout_oos and final_oos
+    assert dev_oos.isdisjoint(heldout_oos)
+    assert dev_oos.isdisjoint(final_oos)
+    assert heldout_oos.isdisjoint(final_oos)
+
+    dev_missing, heldout_missing, final_missing = (
+        missing_syms(dev_items),
+        missing_syms(items_a),
+        missing_syms(final_items),
+    )
+    assert dev_missing.isdisjoint(heldout_missing)
+    assert dev_missing.isdisjoint(final_missing)
+    assert heldout_missing.isdisjoint(final_missing)
+
+    # Verify zero overlap of gold programs on abstention items between heldout and final.
+    heldout_abstain_progs = {
+        it.gold_program
+        for it in items_a
+        if it.regime in {"underspecified", "out_of_scope"}
+    }
+    final_abstain_progs = {
+        it.gold_program
+        for it in final_items
+        if it.regime in {"underspecified", "out_of_scope"}
+    }
+    assert heldout_abstain_progs.isdisjoint(final_abstain_progs)
+
+
+def test_heldout_and_final_concordance_zero_leakage_from_train_corpus(
+    tmp_path: Path,
+) -> None:
+    """Assert 0/16 heldout and final items match train even up to key/constant substitution."""
+    import json
+    import re
+
+    from klab.corpus.logic_compiler import _NOISE_PREFIXES, _NOISE_SUFFIXES, _TYPO_SWAPS
+
+    corpus_dir = tmp_path / "corpus"
+    compile_logic_corpus(corpus_dir, skeletons=400, seed=42)
+
+    key_re = re.compile(r"\b(?:N\d+|R\d+|SKU\d+|CAM\d+)\b")
+    num_re = re.compile(
+        r"(?<![A-Za-z0-9_])[+-]?(?:[0-9]+\.[0-9]+|[0-9]+)(?![A-Za-z0-9_])"
+    )
+
+    def normalize_body(raw_prompt: str) -> str:
+        s = re.sub(r"^\[[A-Z0-9_]+\]\s*", "", raw_prompt).strip()
+        for pref in sorted((p for p in _NOISE_PREFIXES if p), key=len, reverse=True):
+            if s.startswith(pref.strip()):
+                s = s[len(pref.strip()) :].strip()
+                break
+        for suf in sorted((x for x in _NOISE_SUFFIXES if x), key=len, reverse=True):
+            if s.endswith(suf.strip()):
+                s = s[: -len(suf.strip())].strip()
+                break
+        s = re.sub(r"^\[(val|fin)-[a-z]{4}\]\s*", "", s).strip()
+        s = s.replace(" & ", " and ")
+        for clean, typo in _TYPO_SWAPS:
+            s = s.replace(typo, clean)
+        return s
+
+    def normalize_template(raw_prompt: str, ir_text: str) -> tuple[str, str]:
+        body = normalize_body(raw_prompt)
+        body_norm = num_re.sub("<NUM>", key_re.sub("<KEY>", body))
+        ir_norm = num_re.sub("<NUM>", key_re.sub("<KEY>", ir_text))
+        return body_norm, ir_norm
+
+    train_exact: set[tuple[str, str]] = set()
+    train_norm: set[tuple[str, str]] = set()
+    for line in (
+        (corpus_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8").splitlines()
+    ):
+        row = json.loads(line)
+        if not row["prompt"].startswith("<|schema|>\n"):
+            continue
+        user_prompt = (
+            row["prompt"].split("\n<|ingress|>\n", 1)[1].removesuffix("\n<|ir|>\n")
+        )
+        ir_text = row["target"].removesuffix("<|end|>\n")
+        train_exact.add((normalize_body(user_prompt), ir_text))
+        train_norm.add(normalize_template(user_prompt, ir_text))
+
+    heldout = build_concordance_items("heldout")
+    final = build_concordance_items("final")
+
+    heldout_norm: set[tuple[str, str]] = set()
+    final_norm: set[tuple[str, str]] = set()
+    for split_name, items, bucket in (
+        ("heldout", heldout, heldout_norm),
+        ("final", final, final_norm),
+    ):
+        for it in items:
+            exact_pair = (normalize_body(it.prompt), it.gold_ssa)
+            norm_pair = normalize_template(it.prompt, it.gold_ssa)
+            assert exact_pair not in train_exact, (
+                f"{split_name} exact overlap: {exact_pair}"
+            )
+            assert norm_pair not in train_norm, (
+                f"{split_name} template overlap: {norm_pair}"
+            )
+            bucket.add(norm_pair)
+
+    assert heldout_norm.isdisjoint(final_norm), (
+        "heldout and final share normalized templates"
+    )
+
+
+def test_greedy_generate_stops_at_end_and_preserves_special_tokens() -> None:
+    tok = _tiny_transducer_tokenizer()
+    end_id = tok.token_to_id("<|end|>")
+    im_start_id = tok.token_to_id("<|im_start|>")
+    assert end_id is not None and im_start_id is not None
+
+    # 1. Emit valid IR + <|end|> followed by trailing garbage (never emitting <eos>):
+    # _greedy_generate must stop immediately on <|end|> without consuming trailing tokens.
+    ir_ids = tok.encode(
+        'OUT_OF_SCOPE("weather_forecast")', add_special_tokens=False
+    ).ids
+    garbage_ids = tok.encode("TRAILING_GARBAGE", add_special_tokens=False).ids
+    model_ir = _ScriptedTokenModel(
+        tok.get_vocab_size(), [*ir_ids, end_id, *garbage_ids]
+    )
+    loaded_ir = SimpleNamespace(
+        model=model_ir,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(model=SimpleNamespace(max_seq_len=128)),
+    )
+    out_ir = _greedy_generate(loaded_ir, "<|ir|>\n", max_new_tokens=64)
+    assert out_ir == 'OUT_OF_SCOPE("weather_forecast")'
+    assert model_ir.calls == len(ir_ids) + 1
+
+    # 2. Emit <|im_start|> in [EGRESS]: skip_special_tokens=False must preserve it
+    # so the Zero-Identity Lexicon Filter catches the violation.
+    body_ids = tok.encode("Result: 12.5.", add_special_tokens=False).ids
+    model_eg = _ScriptedTokenModel(
+        tok.get_vocab_size(), [im_start_id, *body_ids, end_id]
+    )
+    loaded_eg = SimpleNamespace(
+        model=model_eg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(model=SimpleNamespace(max_seq_len=128)),
+    )
+    out_eg = _greedy_generate(loaded_eg, "<|egress|>\n", max_new_tokens=64)
+    assert "<|im_start|>" in out_eg
+    assert check_zero_identity_lexicon(out_eg) != ()
+
+
+def test_evaluate_waymark_gate_batched_parity_and_byte_memory(tmp_path: Path) -> None:
+    tok = _tiny_transducer_tokenizer()
+    corpus_dir = tmp_path / "corpus"
+    compile_logic_corpus(corpus_dir, skeletons=32, seed=7)
+    gate_path = corpus_dir / "waymark_gate.validation.jsonl"
+
+    vocab = tok.get_vocab_size()
+    # 1. Standard dense model: batched (batch_size=4) must match batch_size=1 exactly.
+    dense_cfg = ModelConfig(
+        vocab_size=vocab,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        ffn_dim=64,
+        max_seq_len=256,
+    )
+    torch.manual_seed(0)
+    dense_model = DenseLM(dense_cfg, AttentionConfig()).eval()
+    loaded_dense = SimpleNamespace(
+        model=dense_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            model=dense_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    serial = evaluate_waymark_gate(loaded_dense, gate_path, batch_size=1)
+    batched = evaluate_waymark_gate(loaded_dense, gate_path, batch_size=4)
+    assert batched["joint_accuracy"] == serial["joint_accuracy"]
+    assert batched["joint_nll"] == pytest.approx(serial["joint_nll"], abs=1e-5)
+    assert batched["joint_brier"] == pytest.approx(serial["joint_brier"], abs=1e-5)
+
+    # 2. Byte-addressed memory checkpoint must succeed cleanly without crashing.
+    byte_cfg = ModelConfig(
+        vocab_size=vocab,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        ffn_dim=64,
+        max_seq_len=256,
+        memory="byte",
+        memory_table_size=128,
+        memory_ngram_size=3,
+        memory_dim=16,
+    )
+    torch.manual_seed(0)
+    byte_model = DenseLM(byte_cfg, AttentionConfig()).eval()
+    loaded_byte = SimpleNamespace(
+        model=byte_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            model=byte_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    byte_res = evaluate_waymark_gate(loaded_byte, gate_path, batch_size=4)
+    assert byte_res["items"] == serial["items"]
+    assert 0.0 <= byte_res["joint_accuracy"] <= 1.0
+
+
+def test_evaluate_concordance_ir_scores_oracle_and_rejects_broken_ir(
+    monkeypatch,
+) -> None:
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-seed-15m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def oracle_generate(_loaded, prompt: str, *, max_new_tokens: int) -> str:
+        if prompt in by_ingress:
+            return by_ingress[prompt].gold_ssa
+        return render_canonical_egress(by_egress[prompt].gold_trace)
+
+    monkeypatch.setattr("klab.probes.concordance._greedy_generate", oracle_generate)
+    perfect = evaluate_concordance_ir(
+        fake_loaded, split="dev", ir_format=IrFormat.SSA.value
+    )
+    assert perfect["parse_valid_rate"] == 1.0
+    assert perfect["counterfactual_exec_acc"] == 1.0
+    assert perfect["abstain_f1"] == 1.0
+    assert perfect["zero_identity_pass_rate"] == 1.0
+    assert perfect["concordance_composite"] == 1.0
+
+    def broken_generate(_loaded, prompt: str, *, max_new_tokens: int) -> str:
+        if prompt in by_ingress:
+            return "Sure, I think the answer is 42!"
+        return "Sorry, I cannot help you with that."
+
+    monkeypatch.setattr("klab.probes.concordance._greedy_generate", broken_generate)
+    rejected = evaluate_concordance_ir(
+        fake_loaded, split="dev", ir_format=IrFormat.SSA.value
+    )
+    assert rejected["parse_valid_rate"] == 0.0
+    assert rejected["counterfactual_exec_acc"] == 0.0
+    assert rejected["abstain_f1"] == 0.0
+    assert rejected["zero_identity_pass_rate"] == 0.0
+    assert all(
+        row["reject_reason"] is not None
+        and row["reject_reason"].startswith("SyntaxReject")
+        for row in rejected["items"]
+    )
