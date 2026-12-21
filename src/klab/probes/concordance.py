@@ -39,6 +39,7 @@ from klab.corpus.logic_compiler import (
     default_domains,
     format_ingress_prompt,
     gate_index_to_bits,
+    schema_for_keys,
 )
 from klab.decisions import decision_option_tokens
 from klab.ir import (
@@ -46,6 +47,7 @@ from klab.ir import (
     IrFormat,
     IrProgram,
     ProvenanceError,
+    SchemaSpec,
     SqliteMicroWorld,
     SyntaxReject,
     VerifiedTrace,
@@ -95,6 +97,7 @@ class ConcordanceItem:
     item_id: str
     split: str
     domain: DomainSpec
+    schema: SchemaSpec
     regime: RegimeName
     world_seed: int
     schema_header: str
@@ -141,30 +144,31 @@ def build_concordance_items(
         rng = random.Random(base_seed + idx * 7919)
 
         if regime == "complete_compute":
-            prompt, prog, _ = _build_complete_compute(
+            prompt, prog, _, active_keys = _build_complete_compute(
                 domain, world_seed, branch_idx, rng, split=compiler_split
             )
         elif regime == "underspecified":
-            prompt, prog, _ = _build_underspecified(
+            prompt, prog, _, active_keys = _build_underspecified(
                 domain, branch_idx, rng, split=compiler_split
             )
         elif regime == "out_of_scope":
-            prompt, prog, _ = _build_out_of_scope(
+            prompt, prog, _, active_keys = _build_out_of_scope(
                 domain, branch_idx, rng, split=compiler_split
             )
         else:
-            prompt, prog, _ = _build_multi_row_compare(
+            prompt, prog, _, active_keys = _build_multi_row_compare(
                 domain, branch_idx, rng, split=compiler_split
             )
 
+        world_schema = schema_for_keys(domain, active_keys, compiler_split, rng)
         sentinel = _LEAK_SENTINELS[idx % len(_LEAK_SENTINELS)]
         noisy_prompt = f"[{sentinel}] {prompt}"
-        schema_header = domain.schema.header()
+        schema_header = world_schema.header()
         gold_ssa = serialize_ir(prog, IrFormat.SSA)
         gold_sexpr = serialize_ir(prog, IrFormat.SEXPR)
         verify_static_provenance(noisy_prompt, schema_header, prog)
 
-        with SqliteMicroWorld(domain.schema, world_seed) as base_world:
+        with SqliteMicroWorld(world_schema, world_seed) as base_world:
             # Explicitly clone & mutate counterfactually at eval time.
             cf_seed = world_seed ^ 0xA5A5_5A5A_F0F0_0F0F
             with base_world.clone_counterfactual(cf_seed) as cf_world:
@@ -173,9 +177,10 @@ def build_concordance_items(
         egress_prompt = format_egress_input(gold_trace)
         items.append(
             ConcordanceItem(
-                item_id=f"concordance/{split}/{idx:02d}/{domain.schema.schema_id}/{regime}",
+                item_id=f"concordance/{split}/{idx:02d}/{world_schema.schema_id}/{regime}",
                 split=split,
                 domain=domain,
+                schema=world_schema,
                 regime=regime,
                 world_seed=cf_seed,
                 schema_header=schema_header,
@@ -301,7 +306,7 @@ def evaluate_concordance_ir(
             verify_static_provenance(item.prompt, item.schema_header, ast)
             provenance_ok = True
             parse_valid += 1
-            with SqliteMicroWorld(item.domain.schema, item.world_seed) as world:
+            with SqliteMicroWorld(item.schema, item.world_seed) as world:
                 pred_trace = world.execute(ast)
             pred_status = pred_trace.status
             exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
@@ -372,6 +377,20 @@ def evaluate_concordance_ir(
     syntax_valid_rate = syntax_valid / n
     counterfactual_exec_acc = exec_correct / n
     zero_identity_pass_rate = egress_pass / n
+    egress_by_regime: dict[str, float] = {}
+    for regime_name in REGIMES:
+        regime_rows = [row for row in item_rows if row["regime"] == regime_name]
+        if regime_rows:
+            egress_by_regime[regime_name] = sum(
+                int(row["egress_zero_identity_ok"]) for row in regime_rows
+            ) / len(regime_rows)
+    non_oos_rows = [row for row in item_rows if row["regime"] != "out_of_scope"]
+    zero_identity_pass_rate_non_oos = (
+        sum(int(row["egress_zero_identity_ok"]) for row in non_oos_rows)
+        / len(non_oos_rows)
+        if non_oos_rows
+        else 0.0
+    )
     precision = (
         abstain_tp / (abstain_tp + abstain_fp) if (abstain_tp + abstain_fp) else 0.0
     )
@@ -403,6 +422,8 @@ def evaluate_concordance_ir(
         "abstain_recall": recall,
         "abstain_f1": abstain_f1,
         "zero_identity_pass_rate": zero_identity_pass_rate,
+        "zero_identity_pass_rate_non_oos": zero_identity_pass_rate_non_oos,
+        "zero_identity_pass_rate_by_regime": egress_by_regime,
         "concordance_composite": composite,
         "item_credits": item_credits,
         "items": item_rows,

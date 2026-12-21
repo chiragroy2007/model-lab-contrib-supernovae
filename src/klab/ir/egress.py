@@ -60,15 +60,15 @@ def format_egress_input(trace: VerifiedTrace) -> str:
     for step in trace.steps:
         lines.append(f"step={step.op}:{step.detail}->{step.result}")
     if trace.status == "OK":
-        emitted = ";".join(f"{name}={_fmt(val)}" for name, val in trace.outputs)
-        lines.append(f"emit={emitted}")
+        emitted = "; ".join(f"{name} = {_fmt(val)}" for name, val in trace.outputs)
+        lines.append(f"emit: {emitted}")
     elif trace.status == "HALT_CLARIFY":
         lines.append("<|halt_clarify|>")
-        lines.append(f"missing={','.join(trace.halt_missing)}")
-        lines.append(f"candidate_ops={','.join(trace.halt_candidate_ops)}")
+        lines.append(f"missing: {', '.join(trace.halt_missing)}")
+        lines.append(f"candidate_ops: {', '.join(trace.halt_candidate_ops)}")
     elif trace.status == "OUT_OF_SCOPE":
         lines.append("<|out_of_scope|>")
-        lines.append(f"concept={trace.out_of_scope_concept}")
+        lines.append(f"concept: {trace.out_of_scope_concept}")
     lines.append("<|egress|>")
     return "\n".join(lines) + "\n"
 
