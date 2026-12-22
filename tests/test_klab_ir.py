@@ -14,6 +14,7 @@ from klab.ir import (
     Emit,
     ExecutionError,
     HaltClarify,
+    HaltResidual,
     IrFormat,
     IrProgram,
     Lookup,
@@ -227,6 +228,42 @@ def test_halt_clarify_static_provenance_enforces_key_or_prompt_grounded_non_colu
     assert exc_unm.value.code == "INVALID_HALT_MISSING"
 
 
+def test_halt_residual_roundtrip_provenance_execution_and_egress() -> None:
+    schema = _thermal_schema()
+    header = schema.header()
+    prompt = "compute temp_c for node N04 excluding readings above 3 sigma"
+    prog = IrProgram(ops=(HaltResidual(span="excluding readings above 3 sigma"),))
+
+    ssa = serialize_ir(prog, IrFormat.SSA)
+    sexpr = serialize_ir(prog, IrFormat.SEXPR)
+    assert ssa == 'HALT_RESIDUAL(span="excluding readings above 3 sigma")'
+    assert parse_ir(ssa, IrFormat.SSA) == prog
+    assert parse_ir(sexpr, IrFormat.SEXPR) == prog
+
+    verify_static_provenance(prompt, header, prog)
+
+    invented = parse_ir('HALT_RESIDUAL(span="outlier filter")', IrFormat.SSA)
+    with pytest.raises(ProvenanceError) as exc_inv:
+        verify_static_provenance(prompt, header, invented)
+    assert exc_inv.value.code == "INVALID_HALT_RESIDUAL_SPAN"
+
+    schema_only = parse_ir('HALT_RESIDUAL(span="limit_c:REAL")', IrFormat.SSA)
+    with pytest.raises(ProvenanceError) as exc_sch:
+        verify_static_provenance(prompt, header, schema_only)
+    assert exc_sch.value.code == "INVALID_HALT_RESIDUAL_SPAN"
+
+    with SqliteMicroWorld(schema, seed=42) as world:
+        trace = world.execute(prog)
+    assert trace.status == "HALT_RESIDUAL"
+    assert trace.halt_residual_span == "excluding readings above 3 sigma"
+    egress_in = format_egress_input(trace)
+    assert "status=HALT_RESIDUAL" in egress_in
+    assert "residual_span: excluding readings above 3 sigma" in egress_in
+    egress_out = render_canonical_egress(trace)
+    assert "excluding readings above 3 sigma" in egress_out
+    assert check_zero_identity_lexicon(egress_out) == ()
+
+
 def test_halt_clarify_on_unbound_formula() -> None:
     schema = _thermal_schema()
     program = parse_ir(
@@ -326,3 +363,35 @@ def test_halt_clarify_byte_level_space_alignment_roundtrip() -> None:
             "HALT_CLARIFY(missing=[ unstated input customs_duty_pct ], candidate_ops=[LOOKUP, CALC])",
             IrFormat.SSA,
         )
+
+
+def test_halt_residual_egress_masks_only_verbatim_quoted_span() -> None:
+    from klab.ir import (
+        VerifiedTrace,
+        check_zero_identity_lexicon,
+        render_canonical_egress,
+    )
+
+    span = "using my custom rule"
+    trace = VerifiedTrace(
+        schema_id="thermal_telemetry",
+        world_seed=1,
+        status="HALT_RESIDUAL",
+        steps=(),
+        outputs=(),
+        halt_missing=(),
+        halt_candidate_ops=(),
+        out_of_scope_concept=None,
+        trace_hash="0" * 64,
+        halt_residual_span=span,
+    )
+    rendered = render_canonical_egress(trace)
+    assert f'"{span}"' in rendered
+    assert check_zero_identity_lexicon(rendered, ignore_quoted_span=span) == ()
+
+    # Any pronoun outside the verbatim quoted span must still be caught.
+    leaked = f'I found unmapped constraint "{span}".'
+    assert check_zero_identity_lexicon(leaked, ignore_quoted_span=span) != ()
+    # Unquoted copy of the span must NOT be masked.
+    unquoted = f"Halt residual (thermal_telemetry): unmapped constraint {span}."
+    assert check_zero_identity_lexicon(unquoted, ignore_quoted_span=span) != ()
