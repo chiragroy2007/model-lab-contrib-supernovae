@@ -76,8 +76,12 @@ mod tests {
         };
         let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
         let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
+        assert!(ssa.contains("fields=[ temp_c, limit_c ]"));
         assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
         assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+        // Compact fields=[temp_c, limit_c] remains backward-compatible on parse.
+        let compact = ssa.replace("fields=[ temp_c, limit_c ]", "fields=[temp_c, limit_c]");
+        assert_eq!(parse_ir(&compact, IrFormat::Ssa).expect("compact lookup parse"), program);
     }
 
     #[test]
@@ -172,9 +176,27 @@ mod tests {
         };
         let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
         let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
-        assert_eq!(ssa, "HALT_RESIDUAL(span=\"excluding readings above 3 sigma\")");
+        assert_eq!(ssa, "HALT_RESIDUAL(span=\" excluding readings above 3 sigma\")");
         assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
+        assert_eq!(
+            parse_ir("HALT_RESIDUAL(span=\"excluding readings above 3 sigma\")", IrFormat::Ssa)
+                .expect("compact halt residual parse"),
+            program
+        );
+        assert!(parse_ir("HALT_RESIDUAL(span=\"   \")", IrFormat::Ssa).is_err());
+        assert_eq!(
+            sexpr,
+            "(program\n  (halt-residual \" excluding readings above 3 sigma\"))"
+        );
         assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+        assert_eq!(
+            parse_ir(
+                "(program\n  (halt-residual \"excluding readings above 3 sigma\"))",
+                IrFormat::SExpr
+            )
+            .expect("compact sexpr halt residual parse"),
+            program
+        );
 
         verify_static_provenance(prompt, schema, &program)
             .expect("verbatim prompt substring passes");
