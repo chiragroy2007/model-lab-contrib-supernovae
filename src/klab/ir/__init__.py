@@ -37,13 +37,18 @@ from klab.ir.ast import (
 )
 from klab.ir.backends import (
     BackendRegistry,
+    CommittedReceipt,
     FabricBackend,
+    Quantity,
     RepoBackend,
     RepoFileSpec,
     StateBackend,
     StepFabricRunner,
     SympyBackend,
     UnitsBackend,
+    is_known_unit,
+    make_quantity,
+    unit_dimension,
 )
 from klab.ir.egress import (
     check_zero_identity_lexicon,
@@ -74,6 +79,18 @@ def native_backend_available() -> bool:
     return _native_backend is not None
 
 
+def _split_native_error(raw: str, default_code: str) -> tuple[str, str]:
+    """Parse ``CODE: message`` emitted by ``_klab_ir_native`` Display impls."""
+    if ": " in raw:
+        prefix, rest = raw.split(": ", 1)
+        if prefix and all(
+            ch.isascii() and (ch.isupper() or ch.isdigit() or ch == "_")
+            for ch in prefix
+        ):
+            return prefix, rest
+    return default_code, raw
+
+
 def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
     """Strictly parse SSA or SExpr IR into an immutable ``IrProgram`` ADT."""
     resolved = IrFormat(fmt)
@@ -81,7 +98,8 @@ def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
         try:
             _native_backend.validate_ir_syntax(text, resolved.value)
         except ValueError as err:
-            raise SyntaxReject(str(err)) from None
+            code, msg = _split_native_error(str(err), "SYNTAX_REJECT")
+            raise SyntaxReject(msg, code=code) from None
     return _py_parse_ir(text, resolved)
 
 
@@ -99,7 +117,8 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                 prompt, schema_header, ssa_text
             )
         except ValueError as err:
-            raise ProvenanceError(str(err)) from None
+            code, msg = _split_native_error(str(err), "PROVENANCE_ERROR")
+            raise ProvenanceError(msg, code=code) from None
     _py_verify_static_provenance(prompt, schema_header, ast)
 
 
@@ -113,6 +132,7 @@ __all__ = [
     "Call",
     "ColumnRef",
     "ColumnSpec",
+    "CommittedReceipt",
     "Emit",
     "ExecutionError",
     "FabricBackend",
@@ -126,6 +146,7 @@ __all__ = [
     "PlanDiff",
     "ProposeWrite",
     "ProvenanceError",
+    "Quantity",
     "RegRef",
     "RepoBackend",
     "RepoFileSpec",
@@ -145,7 +166,9 @@ __all__ = [
     "format_egress_input",
     "format_number",
     "format_string",
+    "is_known_unit",
     "lint_ir_bytelevel_alignment",
+    "make_quantity",
     "native_backend_available",
     "parse_ir",
     "parse_schema_capabilities",
@@ -153,5 +176,6 @@ __all__ = [
     "render_canonical_egress",
     "require_zero_identity",
     "serialize_ir",
+    "unit_dimension",
     "verify_static_provenance",
 ]
