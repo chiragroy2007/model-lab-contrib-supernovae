@@ -1232,6 +1232,19 @@ def _eval(args: argparse.Namespace) -> None:
         raise ValueError("--engram-off requires --answers and a named --checkpoint")
     if args.memory_ablation != "full" and not args.concordance_ir:
         raise ValueError("--memory-ablation requires --concordance-ir")
+    if args.concordance_suite is not None and not args.concordance_ir:
+        raise ValueError("--concordance-suite requires --concordance-ir")
+    if args.symbolic_op_enum and not args.concordance_ir:
+        raise ValueError("--symbolic-op-enum requires --concordance-ir")
+    if args.concordance_ir or args.multiturn_episodes:
+        if args.rerank_k < 1:
+            raise ValueError("--rerank-k must be at least 1")
+        if not 0.0 <= args.waymark_veto_threshold <= 1.0:
+            raise ValueError("--waymark-veto-threshold must be between 0.0 and 1.0")
+        if args.waymark_veto_only and args.waymark_rerank is None:
+            raise ValueError("--waymark-veto-only requires --waymark-rerank")
+        if args.waymark_veto_only and args.rerank_k < 2:
+            raise ValueError("--waymark-veto-only requires --rerank-k >= 2")
     if args.decision_calibration is not None and args.decisions is None:
         raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:
@@ -1327,7 +1340,7 @@ def _eval(args: argparse.Namespace) -> None:
             split=args.concordance_split,
             eval_salt=args.concordance_salt,
             ir_format=args.ir_format,
-            suite_version=args.concordance_suite,
+            suite_version=args.concordance_suite or "v1",
             rerank_k=args.rerank_k,
             waymark_loaded=waymark_loaded,
             waymark_gate_bits=(
@@ -1343,6 +1356,56 @@ def _eval(args: argparse.Namespace) -> None:
             memory_ablation=args.memory_ablation,
         )
         path = write_inference_result(loaded.run, "concordance_ir", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
+    if args.multiturn_episodes:
+        from klab.probes.episodes import evaluate_multiturn_episodes
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            quantized=args.quantized,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        waymark_loaded = None
+        if args.waymark_rerank is not None:
+            wm_runs_dir = (
+                Path(args.waymark_runs_dir)
+                if args.waymark_runs_dir is not None
+                else Path(args.runs_dir)
+            )
+            waymark_loaded = load_run(
+                args.waymark_rerank,
+                wm_runs_dir,
+                args.waymark_checkpoint,
+                args.backend,
+                authorization=args.runtime_authorization,
+                quantized=None,
+                hash_training_state=False,
+                hash_run_data=False,
+            )
+        result = evaluate_multiturn_episodes(
+            loaded,
+            split=args.concordance_split,
+            eval_salt=args.concordance_salt,
+            ir_format=args.ir_format,
+            rerank_k=args.rerank_k,
+            waymark_loaded=waymark_loaded,
+            waymark_gate_bits=(
+                None
+                if args.waymark_gate_bits == "auto"
+                else int(args.waymark_gate_bits)
+            ),
+            waymark_veto_only=args.waymark_veto_only,
+            waymark_veto_threshold=args.waymark_veto_threshold,
+            rerank_temperature=args.rerank_temperature,
+            rerank_top_p=args.rerank_top_p,
+        )
+        path = write_inference_result(loaded.run, "multiturn_episodes", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
         return
     if args.waymark_gate is not None:
@@ -3724,6 +3787,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="Run the counterfactual zero-identity symbolic IR concordance probe suite",
     )
     evaluation_kind.add_argument(
+        "--multiturn-episodes",
+        action="store_true",
+        help="Run live air-gapped multi-turn interactive episodes (clarify->bind, propose->revise->commit->chain, residual->drop)",
+    )
+    evaluation_kind.add_argument(
         "--waymark-gate",
         type=Path,
         help="Score a Waymark-Seed discriminative gate checkpoint on gate JSONL triples",
@@ -3807,8 +3875,8 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     evaluation.add_argument(
         "--concordance-suite",
         choices=("v1", "v2", "v3"),
-        default="v1",
-        help="Concordance IR probe suite version: v1 (16 items/salt, 4 regimes), v2 (24 items/salt, 6 capability slices), or v3 (24 items/salt, 6 multi-backend Step-Function Fabric slices incl. units, sympy, repo, state, and PROPOSE_WRITE)",
+        default=None,
+        help="Concordance IR probe suite version (requires --concordance-ir; default v1): v1 (16 items/salt, 4 regimes), v2 (24 items/salt, 6 capability slices), or v3 (24 items/salt, 6 multi-backend Step-Function Fabric slices incl. units, sympy, repo, state, and PROPOSE_WRITE)",
     )
     evaluation.add_argument(
         "--memory-ablation",

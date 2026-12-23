@@ -1072,3 +1072,173 @@ def test_concordance_v3_step_fabric_slices_and_counterfactual_reseed(
         assert sdata["n"] == 4
         assert sdata["counterfactual_exec_acc"] == 1.0
         assert sdata["zero_identity_pass_rate"] == 1.0
+
+
+def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
+    from klab.ir import (
+        BackendRegistry,
+        IrFormat,
+        SqliteMicroWorld,
+        StateBackend,
+        StepFabricRunner,
+        SympyBackend,
+        UnitsBackend,
+        format_egress_input,
+        render_canonical_egress,
+        serialize_ir,
+    )
+    from klab.probes.episodes import (
+        EPISODE_PATTERNS,
+        build_multiturn_episodes,
+        evaluate_multiturn_episodes,
+    )
+
+    dev_eps = build_multiturn_episodes("dev", eval_salt=0)
+    heldout_eps = build_multiturn_episodes("heldout", eval_salt=0)
+    final_eps = build_multiturn_episodes("final", eval_salt=0)
+    for eps in (dev_eps, heldout_eps, final_eps):
+        assert len(eps) == 12
+        assert {ep.pattern for ep in eps} == set(EPISODE_PATTERNS)
+        for ep in eps:
+            assert ep.turn1_sentinel in ep.turns[0].prompt
+            for later in ep.turns[1:]:
+                assert ep.turn1_sentinel not in later.prompt
+
+    gold_ingress: dict[str, str] = {}
+    gold_egress: dict[str, str] = {}
+    for ep in heldout_eps:
+        prev_trace = None
+        with SqliteMicroWorld(ep.schema, ep.world_seed) as world:
+            repo_backend = ep.base_registry.get("repo")
+            for turn in ep.turns:
+                if turn.bind_state_from_prev_handle is not None:
+                    reg = BackendRegistry(
+                        (
+                            UnitsBackend(),
+                            SympyBackend(),
+                            repo_backend,
+                            StateBackend.from_traces(
+                                {turn.bind_state_from_prev_handle: prev_trace}
+                            ),
+                        )
+                    )
+                else:
+                    reg = ep.base_registry
+                runner = StepFabricRunner(world=world, registry=reg)
+                hdr = runner.schema_header()
+                gold_ingress[
+                    f"<|schema|>\n{hdr}\n<|ingress|>\n{turn.prompt}\n<|ir|>\n"
+                ] = serialize_ir(turn.gold_program, IrFormat.SSA)
+                tr = runner.execute(turn.gold_program)
+                gold_egress[format_egress_input(tr)] = render_canonical_egress(tr)
+                if turn.requires_approval_apply and tr.status == "PLAN_READY":
+                    runner.apply_plan(tr, approved=True)
+                prev_trace = tr
+
+    def perfect_oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in gold_ingress:
+            return gold_ingress[prompt]
+        return gold_egress[prompt]
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", perfect_oracle)
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung5b-40m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+    res = evaluate_multiturn_episodes(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa"
+    )
+    assert res["episodes"] == 12
+    assert res["turns"] == 28
+    assert res["episode_pass_rate"] == 1.0
+    assert res["turn_parse_rate"] == 1.0
+    assert res["turn_exec_acc"] == 1.0
+    assert res["cascaded_turn_parse_rate"] == 1.0
+    assert res["cascaded_turn_exec_acc"] == 1.0
+    assert res["turn_egress_rate"] == 1.0
+    assert res["prompt_leaks"] == 0
+    assert res["lexicon_violations"] == 0
+    for pat in EPISODE_PATTERNS:
+        assert res["by_pattern"][pat]["episode_pass_rate"] == 1.0
+        assert res["by_pattern"][pat]["cascaded_turn_exec_acc"] == 1.0
+
+    # Fault injection: fail Turn 1 of every propose_revise_commit_chain episode while
+    # Turns 2 & 3 still succeed standalone -> strictly cascaded accuracy drops below standalone.
+    chain_t1_prompts = {
+        ep.turns[0].prompt
+        for ep in heldout_eps
+        if ep.pattern == "propose_revise_commit_chain"
+    }
+
+    def broken_chain_t1(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in gold_egress:
+            return gold_egress[prompt]
+        if any(t1 in prompt for t1 in chain_t1_prompts):
+            return "INVALID SYNTAX"
+        return gold_ingress[prompt]
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", broken_chain_t1)
+    fault_res = evaluate_multiturn_episodes(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa"
+    )
+    assert fault_res["episode_pass_rate"] == pytest.approx(8 / 12)
+    assert fault_res["turn_exec_acc"] == pytest.approx(24 / 28)
+    assert fault_res["cascaded_turn_exec_acc"] == pytest.approx(16 / 28)
+    assert fault_res["cascaded_turn_exec_acc"] < fault_res["turn_exec_acc"]
+    assert (
+        fault_res["by_pattern"]["propose_revise_commit_chain"]["cascaded_turn_exec_acc"]
+        == 0.0
+    )
+    assert fault_res["by_pattern"]["propose_revise_commit_chain"][
+        "turn_exec_acc"
+    ] == pytest.approx(8 / 12)
+    chain_rows = [
+        r
+        for r in fault_res["episode_rows"]
+        if r["pattern"] == "propose_revise_commit_chain"
+    ]
+    assert all(r["turns"][1]["used_gold_state_fallback"] for r in chain_rows)
+
+    # Input validation guards match evaluate_concordance_ir.
+    with pytest.raises(ValueError, match="rerank_k"):
+        evaluate_multiturn_episodes(fake_loaded, rerank_k=0)
+    with pytest.raises(ValueError, match="waymark_veto_threshold"):
+        evaluate_multiturn_episodes(fake_loaded, waymark_veto_threshold=1.5)
+    with pytest.raises(ValueError, match="waymark_veto_only requires waymark_loaded"):
+        evaluate_multiturn_episodes(fake_loaded, rerank_k=2, waymark_veto_only=True)
+    with pytest.raises(ValueError, match="waymark_veto_only requires rerank_k >= 2"):
+        evaluate_multiturn_episodes(
+            fake_loaded,
+            rerank_k=1,
+            waymark_loaded=SimpleNamespace(),
+            waymark_veto_only=True,
+        )
+
+    # CLI _eval flag parity for --multiturn-episodes.
+    from klab.cli.main import _eval, build_parser
+
+    parser = build_parser()
+    for bad_argv, match in (
+        (
+            ["eval", "run1", "--multiturn-episodes", "--rerank-k", "0"],
+            "--rerank-k",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--waymark-veto-only"],
+            "--waymark-veto-only",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--concordance-suite", "v3"],
+            "--concordance-suite",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--symbolic-op-enum"],
+            "--symbolic-op-enum",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _eval(parser.parse_args(bad_argv))
