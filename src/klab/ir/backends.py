@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib.metadata import entry_points
+from typing import Any, Protocol, runtime_checkable
 
 import sympy as sp
 
@@ -376,20 +379,22 @@ def _compute_receipt_hash(
     before: float | str,
     committed_value: float | str,
     plan_hash: str,
+    unit: str | None = None,
 ) -> str:
-    return canonical_digest(
-        {
-            "schema_id": schema_id,
-            "world_seed": world_seed,
-            "table": table,
-            "key_col": key_col,
-            "key_val": key_val,
-            "field": field,
-            "before": _format_value(before),
-            "committed_value": _format_value(committed_value),
-            "plan_hash": plan_hash,
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema_id": schema_id,
+        "world_seed": world_seed,
+        "table": table,
+        "key_col": key_col,
+        "key_val": key_val,
+        "field": field,
+        "before": _format_value(before),
+        "committed_value": _format_value(committed_value),
+        "plan_hash": plan_hash,
+    }
+    if unit is not None:
+        payload["unit"] = unit
+    return canonical_digest(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +417,7 @@ class CommittedReceipt:
     plan_hash: str
     receipt_hash: str
     row: tuple[tuple[str, int | float | str], ...]
+    unit: str | None = None
 
     def verify_hash(self) -> None:
         """Recompute and verify ``receipt_hash`` and committed row consistency."""
@@ -425,6 +431,7 @@ class CommittedReceipt:
             before=self.before,
             committed_value=self.committed_value,
             plan_hash=self.plan_hash,
+            unit=self.unit,
         )
         if self.receipt_hash != expected:
             raise ExecutionError(
@@ -468,20 +475,33 @@ class CommittedReceipt:
 
 
 class StateBackend:
-    """Multi-turn state backend exposing ONLY verified prior-turn trace scalars."""
+    """Multi-turn state backend exposing ONLY verified prior-turn trace scalars & units."""
 
     name: str = "state"
     ops: tuple[str, ...] = ("GET",)
 
-    def __init__(self, handles: dict[str, int | float | str]) -> None:
+    def __init__(
+        self,
+        handles: dict[str, int | float | str],
+        *,
+        units: Mapping[str, str | None] | None = None,
+    ) -> None:
         self._handles = dict(handles)
+        self._units: dict[str, str | None] = {
+            h: (units.get(h) if units is not None else None) for h in self._handles
+        }
+
+    def unit_for(self, handle: str) -> str | None:
+        """Return the physical unit preserved for ``handle``, or ``None``."""
+        return self._units.get(handle)
 
     @classmethod
     def from_committed(
         cls, named_receipts: dict[str, CommittedReceipt]
     ) -> StateBackend:
-        """Bind post-commit database values strictly from :class:`CommittedReceipt`."""
+        """Bind post-commit database values & units strictly from :class:`CommittedReceipt`."""
         handles: dict[str, int | float | str] = {}
+        units: dict[str, str | None] = {}
         for handle, receipt in named_receipts.items():
             if not isinstance(receipt, CommittedReceipt):
                 raise ExecutionError(
@@ -490,7 +510,8 @@ class StateBackend:
                 )
             receipt.verify_hash()
             handles[handle] = receipt.committed_value
-        return cls(handles)
+            units[handle] = receipt.unit
+        return cls(handles, units=units)
 
     @classmethod
     def from_traces(
@@ -499,19 +520,22 @@ class StateBackend:
         *,
         allow_draft_plan: bool = False,
     ) -> StateBackend:
-        """Bind verified prior-turn outputs or post-commit receipts.
+        """Bind verified prior-turn outputs/units or post-commit receipts.
 
         Uncommitted ``PLAN_READY`` drafts are refused with
         ``UNCOMMITTED_PLAN_STATE`` unless ``allow_draft_plan=True`` is
         explicitly passed (for pre-commit draft revision turns).
         """
         handles: dict[str, int | float | str] = {}
+        units: dict[str, str | None] = {}
         for handle, item in named_traces.items():
             if isinstance(item, CommittedReceipt):
                 item.verify_hash()
                 handles[handle] = item.committed_value
+                units[handle] = item.unit
             elif item.status == "OK" and item.outputs:
                 handles[handle] = item.outputs[-1][1]
+                units[handle] = item.output_units[-1][1] if item.output_units else None
             elif item.status == "PLAN_READY" and item.plan_diff is not None:
                 if not allow_draft_plan:
                     raise ExecutionError(
@@ -520,12 +544,13 @@ class StateBackend:
                         code="UNCOMMITTED_PLAN_STATE",
                     )
                 handles[handle] = item.plan_diff.after
+                units[handle] = item.plan_diff.unit
             else:
                 raise ExecutionError(
                     f"cannot bind non-value trace status {item.status!r} to handle {handle!r}",
                     code="INVALID_STATE_TRACE",
                 )
-        return cls(handles)
+        return cls(handles, units=units)
 
     def capability_line(self) -> str:
         return f"backend {self.name}({', '.join(self.ops)})"
@@ -584,6 +609,257 @@ class BackendRegistry:
     ) -> int | float | str:
         return self.get(backend_name).call(op, args)
 
+    @classmethod
+    def from_names(
+        cls,
+        names: Sequence[str],
+        *,
+        params: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> BackendRegistry:
+        """Construct a registry from built-in and ``klab.backends`` entry-point names."""
+        params_map = params or {}
+        instances = tuple(build_backend(name, params_map.get(name)) for name in names)
+        return cls(instances)
+
+
+# --- 5. Pluggable Entry-Point Registry (`klab.backends`) --------------------
+
+BACKEND_ENTRY_POINT_GROUP = "klab.backends"
+_BACKEND_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_BACKEND_OP_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+
+BackendBuilder = Callable[[Mapping[str, Any] | None], FabricBackend]
+
+
+@dataclass(frozen=True, slots=True)
+class BackendSpec:
+    """Typed declaration of one deterministic backend registered in ``klab.backends``.
+
+    External packages expose custom backends without modifying Lab core by
+    declaring an entry point in the ``klab.backends`` group whose name matches
+    ``BackendSpec.name``::
+
+        [project.entry-points."klab.backends"]
+        "duckdb" = "my_pkg.duckdb_backend:BACKEND_SPEC"
+    """
+
+    name: str
+    ops: tuple[str, ...]
+    build: BackendBuilder
+    mutating_ops: tuple[str, ...] = ()
+    description: str = ""
+    source: str = "klab"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _BACKEND_NAME_RE.fullmatch(self.name):
+            raise ValueError(
+                f"backend name must be lowercase letters, digits and underscores: {self.name!r}"
+            )
+        if not self.ops:
+            raise ValueError(f"backend {self.name!r} must declare at least one op")
+        for op in self.ops:
+            if not isinstance(op, str) or not _BACKEND_OP_RE.fullmatch(op):
+                raise ValueError(
+                    f"backend {self.name!r} op must be UPPER_SNAKE_CASE: {op!r}"
+                )
+        for mop in self.mutating_ops:
+            if mop not in self.ops:
+                raise ValueError(
+                    f"mutating op {mop!r} on backend {self.name!r} must be listed in ops"
+                )
+        if not callable(self.build):
+            raise TypeError(f"backend {self.name!r} build must be callable")
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+
+def _build_units_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    if params:
+        raise ValueError("built-in 'units' backend accepts no parameters")
+    return UnitsBackend()
+
+
+def _build_sympy_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    if params:
+        raise ValueError("built-in 'sympy' backend accepts no parameters")
+    return SympyBackend()
+
+
+def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    cfg = dict(params or {})
+    if not cfg:
+        return RepoBackend({})
+    keys = set(cfg)
+    if keys == {"files"}:
+        raw_files = cfg["files"]
+        if not isinstance(raw_files, Mapping):
+            raise ValueError("repo backend 'files' param must map path -> lines")
+        files = {
+            str(path): tuple(str(line) for line in lines)
+            for path, lines in raw_files.items()
+        }
+        return RepoBackend(files)
+    if keys == {"seed", "specs"}:
+        specs = tuple(
+            s if isinstance(s, RepoFileSpec) else RepoFileSpec(**dict(s))
+            for s in cfg["specs"]
+        )
+        return RepoBackend.from_seed(int(cfg["seed"]), specs)
+    raise ValueError(
+        "built-in 'repo' backend accepts either {'files': ...} or {'seed': ..., 'specs': ...}, "
+        f"got keys {sorted(keys)!r}"
+    )
+
+
+def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    cfg = dict(params or {})
+    extra = set(cfg) - {"handles", "units"}
+    if extra:
+        raise ValueError(
+            f"built-in 'state' backend accepts only 'handles'/'units', got unexpected keys {sorted(extra)!r}"
+        )
+    handles = cfg.get("handles")
+    units = cfg.get("units")
+    if handles is None:
+        return StateBackend({})
+    if not isinstance(handles, Mapping):
+        raise TypeError("state backend 'handles' param must be a mapping")
+    if units is not None and not isinstance(units, Mapping):
+        raise TypeError("state backend 'units' param must be a mapping")
+    return StateBackend(dict(handles), units=dict(units) if units is not None else None)
+
+
+BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
+    spec.name: spec
+    for spec in (
+        BackendSpec(
+            name="units",
+            ops=UnitsBackend.ops,
+            build=_build_units_backend,
+            description="Dimensional physics unit conversion (pint-compatible)",
+        ),
+        BackendSpec(
+            name="sympy",
+            ops=SympyBackend.ops,
+            build=_build_sympy_backend,
+            description="Exact rational symbolic algebra powered by SymPy",
+        ),
+        BackendSpec(
+            name="repo",
+            ops=RepoBackend.ops,
+            build=_build_repo_backend,
+            description="Deterministic ripgrep-style virtual codebase search",
+        ),
+        BackendSpec(
+            name="state",
+            ops=StateBackend.ops,
+            build=_build_state_backend,
+            description="Air-gapped multi-turn VerifiedTrace / CommittedReceipt handles",
+        ),
+    )
+}
+
+
+def builtin_backend_names() -> tuple[str, ...]:
+    """Return names of all deterministic backends shipped in Lab core."""
+    return tuple(BUILTIN_BACKENDS.keys())
+
+
+def is_builtin_backend(name: str) -> bool:
+    """Return True iff ``name`` is a built-in deterministic backend."""
+    return name in BUILTIN_BACKENDS
+
+
+def _load_external_backend(
+    name: str, *, matches: Sequence[Any] | None = None
+) -> BackendSpec | None:
+    resolved = (
+        list(matches)
+        if matches is not None
+        else [
+            entry
+            for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP)
+            if entry.name == name
+        ]
+    )
+    if not resolved:
+        return None
+    if len(resolved) > 1:
+        owners = sorted(
+            entry.dist.name if entry.dist is not None else entry.value
+            for entry in resolved
+        )
+        raise ValueError(
+            f"backend {name!r} is registered by more than one package: "
+            + ", ".join(owners)
+        )
+    entry = resolved[0]
+    loaded = entry.load()
+    if not isinstance(loaded, BackendSpec):
+        raise TypeError(
+            f"entry point {name!r} ({entry.value}) must name a klab.ir.backends.BackendSpec"
+        )
+    if loaded.name != name:
+        raise ValueError(
+            f"entry point {name!r} names backend {loaded.name!r}; the two must match"
+        )
+    source = (
+        f"{entry.dist.name} {entry.dist.version}"
+        if entry.dist is not None
+        else entry.value
+    )
+    return replace(loaded, source=source)
+
+
+def discover_backends(*, include_builtins: bool = True) -> dict[str, BackendSpec]:
+    """Discover all available built-in and installed ``klab.backends`` entry points."""
+    specs: dict[str, BackendSpec] = dict(BUILTIN_BACKENDS) if include_builtins else {}
+    by_name: dict[str, list[Any]] = {}
+    for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP):
+        by_name.setdefault(entry.name, []).append(entry)
+    for name in sorted(by_name):
+        if name in BUILTIN_BACKENDS:
+            raise ValueError(
+                f"external klab.backends entry point {name!r} collides with built-in backend"
+            )
+        loaded = _load_external_backend(name, matches=by_name[name])
+        if loaded is not None:
+            specs[name] = loaded
+    return specs
+
+
+def backend_spec(name: str) -> BackendSpec:
+    """Resolve ``name`` from built-in backends or ``klab.backends`` entry points."""
+    found = BUILTIN_BACKENDS.get(name)
+    if found is None and isinstance(name, str) and _BACKEND_NAME_RE.fullmatch(name):
+        found = _load_external_backend(name)
+    if found is None:
+        raise ValueError(
+            f"unknown backend {name!r}: Lab ships {', '.join(builtin_backend_names())}; "
+            f"external backends must register a {BACKEND_ENTRY_POINT_GROUP!r} entry point named {name!r}"
+        )
+    return found
+
+
+def build_backend(name: str, params: Mapping[str, Any] | None = None) -> FabricBackend:
+    """Instantiate a validated :class:`FabricBackend` by registered name."""
+    spec = backend_spec(name)
+    instance = spec.build(params)
+    if not isinstance(instance, FabricBackend):
+        raise TypeError(
+            f"backend builder for {name!r} returned {type(instance).__name__}, expected FabricBackend"
+        )
+    if instance.name != spec.name:
+        raise ValueError(
+            f"backend builder for {name!r} returned backend named {instance.name!r}"
+        )
+    if tuple(instance.ops) != spec.ops:
+        raise ValueError(
+            f"backend builder for {name!r} returned ops {tuple(instance.ops)!r}, expected {spec.ops!r}"
+        )
+    return instance
+
 
 def _compute_plan_hash(
     *,
@@ -595,19 +871,21 @@ def _compute_plan_hash(
     field: str,
     before: float | str,
     after: float | str,
+    unit: str | None = None,
 ) -> str:
-    return canonical_digest(
-        {
-            "schema_id": schema_id,
-            "world_seed": world_seed,
-            "table": table,
-            "key_col": key_col,
-            "key_val": key_val,
-            "field": field,
-            "before": _format_value(before),
-            "after": _format_value(after),
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema_id": schema_id,
+        "world_seed": world_seed,
+        "table": table,
+        "key_col": key_col,
+        "key_val": key_val,
+        "field": field,
+        "before": _format_value(before),
+        "after": _format_value(after),
+    }
+    if unit:
+        payload["unit"] = unit
+    return canonical_digest(payload)
 
 
 class StepFabricRunner:
@@ -859,6 +1137,17 @@ class StepFabricRunner:
                         result_val = self.registry.call(
                             backend, backend_op, resolved_args
                         )
+                        if (
+                            backend == "state"
+                            and backend_op == "GET"
+                            and len(resolved_args) == 1
+                            and isinstance(resolved_args[0], str)
+                        ):
+                            state_b = self.registry.get("state")
+                            if isinstance(state_b, StateBackend):
+                                preserved_unit = state_b.unit_for(resolved_args[0])
+                                if preserved_unit:
+                                    reg_units[dst.name] = preserved_unit
                     regs[dst.name] = result_val
                     rendered_args = ",".join(_format_value(a) for a in resolved_args)
                     steps.append(
@@ -944,6 +1233,11 @@ class StepFabricRunner:
                     delta: int | float | None = None
                     if not isinstance(before, str) and not isinstance(after, str):
                         delta = round(float(after) - float(before), 4)
+                    plan_unit = (
+                        target_col_spec.unit
+                        if (target_col_spec is not None and target_col_spec.unit)
+                        else (val_unit or None)
+                    )
                     plan_hash = _compute_plan_hash(
                         schema_id=self.schema_id,
                         world_seed=self.world_seed,
@@ -953,6 +1247,7 @@ class StepFabricRunner:
                         field=field,
                         before=before,
                         after=after,
+                        unit=plan_unit,
                     )
                     diff = PlanDiff(
                         table=table,
@@ -963,6 +1258,7 @@ class StepFabricRunner:
                         after=after,
                         delta=delta,
                         plan_hash=plan_hash,
+                        unit=plan_unit,
                     )
                     steps.append(
                         TraceStep(
@@ -1051,6 +1347,10 @@ class StepFabricRunner:
                     outputs = tuple(
                         (ref.canonical(), resolve(ref)) for ref in emit_fields
                     )
+                    output_units = tuple(
+                        (ref.canonical(), resolve_unit(ref) or None)
+                        for ref in emit_fields
+                    )
                     step_tuple = tuple(steps)
                     trace_hash = _build_trace_hash(
                         status="OK",
@@ -1072,6 +1372,7 @@ class StepFabricRunner:
                         halt_candidate_ops=(),
                         out_of_scope_concept=None,
                         trace_hash=trace_hash,
+                        output_units=output_units,
                     )
         raise ExecutionError("program ended without terminal op")
 
@@ -1115,6 +1416,7 @@ class StepFabricRunner:
             field=diff.field,
             before=diff.before,
             after=diff.after,
+            unit=diff.unit or None,
         )
         if diff.plan_hash != expected_hash:
             raise ExecutionError(
@@ -1130,6 +1432,15 @@ class StepFabricRunner:
             new_value=diff.after,
         )
         committed_value = committed_row[diff.field]
+        tbl_spec = self.world.schema.table_map().get(diff.table)
+        col_unit = (
+            next(
+                (c.unit for c in tbl_spec.columns if c.name == diff.field and c.unit),
+                None,
+            )
+            if tbl_spec is not None
+            else None
+        ) or diff.unit
         receipt_hash = _compute_receipt_hash(
             schema_id=self.schema_id,
             world_seed=self.world_seed,
@@ -1140,6 +1451,7 @@ class StepFabricRunner:
             before=diff.before,
             committed_value=committed_value,
             plan_hash=diff.plan_hash,
+            unit=col_unit,
         )
         return CommittedReceipt(
             schema_id=self.schema_id,
@@ -1153,6 +1465,7 @@ class StepFabricRunner:
             plan_hash=diff.plan_hash,
             receipt_hash=receipt_hash,
             row=tuple(committed_row.items()),
+            unit=col_unit,
         )
 
     def _halt_clarify(
@@ -1187,7 +1500,11 @@ class StepFabricRunner:
 
 
 __all__ = [
+    "BACKEND_ENTRY_POINT_GROUP",
+    "BUILTIN_BACKENDS",
+    "BackendBuilder",
     "BackendRegistry",
+    "BackendSpec",
     "CommittedReceipt",
     "FabricBackend",
     "Quantity",
@@ -1197,6 +1514,11 @@ __all__ = [
     "StepFabricRunner",
     "SympyBackend",
     "UnitsBackend",
+    "backend_spec",
+    "build_backend",
+    "builtin_backend_names",
+    "discover_backends",
+    "is_builtin_backend",
     "is_known_unit",
     "make_quantity",
     "unit_dimension",
