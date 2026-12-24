@@ -29,13 +29,28 @@ fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, Proven
         }
         let head = line[..open].trim();
         let inner = &line[open + 1..line.len() - 1];
+        if inner.contains('(') || inner.contains(')') {
+            return Err(ProvenanceError::new(
+                "INVALID_SCHEMA_HEADER",
+                format!("malformed schema header line: {line}"),
+            ));
+        }
         if let Some(rest) = head.strip_prefix("backend") {
             if rest.starts_with(char::is_whitespace) {
                 let backend_name = rest.trim();
-                if backend_name.is_empty() {
+                let valid_backend = !backend_name.is_empty()
+                    && backend_name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && backend_name
+                        .as_bytes()
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                if !valid_backend {
                     return Err(ProvenanceError::new(
                         "INVALID_SCHEMA_HEADER",
-                        format!("empty backend name: {line}"),
+                        format!("malformed backend header line: {line}"),
                     ));
                 }
                 let mut ops: HashSet<String> = HashSet::new();
@@ -55,7 +70,35 @@ fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, Proven
                 continue;
             }
         }
-        let table = head;
+        let mut table = head;
+        if let Some(before) = table.strip_suffix("[ro]") {
+            table = before.trim_end();
+        } else if let Some(before) = table.strip_suffix("[rw]") {
+            table = before.trim_end();
+        }
+        if let Some(rest) = table.strip_prefix("table") {
+            if rest.starts_with(char::is_whitespace) {
+                let candidate = rest.trim();
+                if !candidate.is_empty() {
+                    table = candidate;
+                }
+            }
+        }
+        let valid_table = !table.is_empty()
+            && table
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && table
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !valid_table {
+            return Err(ProvenanceError::new(
+                "INVALID_SCHEMA_HEADER",
+                format!("malformed schema header line: {line}"),
+            ));
+        }
         let mut cols: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for part in inner.split(',') {
