@@ -346,3 +346,206 @@ def test_closed_loop_foraging_resolves_dim_conflict_blocks_ro_access_and_preserv
     assert tr_acoustic.status == "HALT_BUDGET_EXHAUSTED"
     assert tr_acoustic.rounds_used == 1
     assert tr_acoustic.conflicts == ()
+
+
+def test_foraging_bounded_2hop_recovers_chain_missed_by_1hop() -> None:
+    """Rung 19 Gate 1: max_inspect_hops=1 misses 2-hop C (buried in 25 same-unit distractors) while max_inspect_hops=2 grounds A->B->C."""
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    tbl_a = TableSpec(
+        name="gauge_probe_raw",
+        key_col="gp_id",
+        columns=(
+            ColumnSpec("gp_id", "TEXT"),
+            ColumnSpec("raw_v", "REAL", low=1.0, high=10.0, precision=2, unit="V"),
+        ),
+        row_keys=("GP-71",),
+        writable=False,
+    )
+    tbl_b = TableSpec(
+        name="calib_bridge_ref",
+        key_col="br_tag",
+        columns=(
+            ColumnSpec("br_tag", "TEXT"),
+            ColumnSpec(
+                "gain_pct", "REAL", low=85.0, high=115.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("CB-71",),
+        writable=False,
+    )
+    tbl_c = TableSpec(
+        name="thermal_trip_vault",
+        key_col="lim_ref",
+        columns=(
+            ColumnSpec("lim_ref", "TEXT"),
+            ColumnSpec(
+                "max_kelvin", "REAL", low=310.0, high=420.0, precision=2, unit="degK"
+            ),
+        ),
+        row_keys=("TV-71",),
+        writable=False,
+    )
+    runner = ForagingRunner(
+        [*pool, tbl_a, tbl_b, tbl_c],
+        fk_edges=(
+            ("gauge_probe_raw", "calib_bridge_ref", "hop1_calib_map"),
+            ("calib_bridge_ref", "thermal_trip_vault", "hop2_limit_ref"),
+        ),
+        active_backends=("units", "sympy"),
+        seed=10101,
+    )
+    q = ProbeQuery(terms=("gauge_probe_raw",), dims=("degK",), access="ro")
+    sketch = TypedHoleSketch(required_dims=("degK",), access="ro")
+
+    # 1-hop budget: reaches A -> B, misses 2-hop C (buried among 25 degK distractors)!
+    tr_1hop = runner.run(
+        [q],
+        sketch=sketch,
+        budget=ForagingBudget(
+            max_probe_steps=2,
+            max_inspect_hops=1,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="twohop_1hop_budget",
+    )
+    assert "thermal_trip_vault" not in {t.name for t in tr_1hop.selected_tables}
+
+    # 2-hop budget: strictly bounded to max_inspected_tables=3, traverses A -> B -> C and recovers C!
+    tr_2hop = runner.run(
+        [q],
+        sketch=sketch,
+        budget=ForagingBudget(
+            max_probe_steps=2,
+            max_inspect_hops=2,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="twohop_2hop_budget",
+    )
+    assert tr_2hop.status == "GROUNDED"
+    assert len(tr_2hop.selected_tables) == 3
+    assert {t.name for t in tr_2hop.selected_tables} == {
+        "gauge_probe_raw",
+        "calib_bridge_ref",
+        "thermal_trip_vault",
+    }
+    assert "temperature" in tr_2hop.grounded_dims
+    assert tr_2hop.ungrounded_dims == ()
+    assert len(tr_2hop.inspected_edges) == 2
+
+
+def test_foraging_budget_rejects_non_int_and_bool_values() -> None:
+    for bad in (True, False, 1.5, float("inf"), float("nan"), "3", 0, -1):
+        with pytest.raises(ValueError, match="max_inspected_tables"):
+            ForagingBudget(max_inspected_tables=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_tables"):
+        ForagingBudget(max_tables=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_inspect_hops"):
+        ForagingBudget(max_inspect_hops=1.5)  # type: ignore[arg-type]
+
+
+def test_foraging_branching_seed_does_not_starve_hop2_and_backfills_stars() -> None:
+    from klab.probes.epistemic_assay import (
+        build_200_distractor_pool,
+        build_s6_twohop_assay_items,
+    )
+
+    pool = build_200_distractor_pool()
+    side_aux = TableSpec(
+        name="side_note_aux",
+        key_col="sn_id",
+        columns=(
+            ColumnSpec("sn_id", "TEXT"),
+            ColumnSpec("aux_pct", "REAL", unit="pct"),
+        ),
+        row_keys=("SN-1",),
+        writable=False,
+    )
+
+    # Branching 2-hop: adding a side FK edge from seed A must NOT starve hop 2 (C)
+    for item in build_s6_twohop_assay_items():
+        seed_a = item.target_tables[0]
+        catalog = list(pool) + list(item.target_tables) + [side_aux]
+        fk_edges = list(item.fk_edges) + [(seed_a.name, side_aux.name, "fk_side_aux")]
+        runner = ForagingRunner(catalog, fk_edges=fk_edges)
+        dim_map = {
+            "degK": "temperature",
+            "lpm": "flow_rate",
+            "uM": "molarity",
+        }
+        target_unit = next(c.unit for c in item.target_tables[2].columns if c.unit)
+        q = ProbeQuery(
+            terms=(seed_a.name,),
+            dims=(dim_map[target_unit],),
+            max_k=3,
+        )
+        tr = runner.run(
+            [q],
+            budget=ForagingBudget(
+                max_probe_steps=1,
+                max_inspect_hops=2,
+                max_tables=3,
+                max_inspected_tables=3,
+            ),
+            item_id=f"{item.item_id}_branching",
+        )
+        assert tr.status == "GROUNDED"
+        assert {t.name for t in tr.selected_tables} == {
+            t.name for t in item.target_tables
+        }
+
+    # 1-hop star graph with no hop-2 edges still backfills reserved slots
+    star_root = TableSpec(
+        name="star_root_tbl",
+        key_col="sr_id",
+        columns=(
+            ColumnSpec("sr_id", "TEXT"),
+            ColumnSpec("val_a", "REAL", unit="A"),
+        ),
+        row_keys=("SR-1",),
+        writable=False,
+    )
+    star_b1 = TableSpec(
+        name="star_branch_one",
+        key_col="sb1_id",
+        columns=(
+            ColumnSpec("sb1_id", "TEXT"),
+            ColumnSpec("val_v", "REAL", unit="V"),
+        ),
+        row_keys=("SB1-1",),
+        writable=False,
+    )
+    star_b2 = TableSpec(
+        name="star_branch_two",
+        key_col="sb2_id",
+        columns=(
+            ColumnSpec("sb2_id", "TEXT"),
+            ColumnSpec("val_s", "REAL", unit="s"),
+        ),
+        row_keys=("SB2-1",),
+        writable=False,
+    )
+    star_runner = ForagingRunner(
+        [star_root, star_b1, star_b2],
+        fk_edges=[
+            ("star_root_tbl", "star_branch_one", "fk_1"),
+            ("star_root_tbl", "star_branch_two", "fk_2"),
+        ],
+    )
+    star_tr = star_runner.run(
+        [ProbeQuery(terms=("star_root_tbl",), dims=("energy",), max_k=3)],
+        budget=ForagingBudget(
+            max_probe_steps=1,
+            max_inspect_hops=2,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="star_backfill",
+    )
+    assert star_tr.status == "GROUNDED"
+    assert {t.name for t in star_tr.selected_tables} == {
+        "star_root_tbl",
+        "star_branch_one",
+        "star_branch_two",
+    }
