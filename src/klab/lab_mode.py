@@ -768,7 +768,12 @@ def text_checks(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> di
         and base.get("protocol") == cand.get("protocol")
         and base.get("text_sha256") == cand.get("text_sha256")
         and base.get("bytes") == cand.get("bytes")
-        and bool(base.get("bytes")),
+        and bool(base.get("bytes"))
+        and (
+            "document_bytes" not in base
+            or "document_bytes" not in cand
+            or base["document_bytes"] == cand["document_bytes"]
+        ),
         "finite_bits_per_byte": present
         and all(
             isinstance(text.get("bits_per_byte"), (int, float))
@@ -829,10 +834,25 @@ def compare(
         "heldout_relative": delta / base_value if base_value else None,
         **checks,
     }
-    if metric == "loss" and texts["same_text"] and texts["finite_bits_per_byte"]:
-        result["bits_per_byte_delta"] = float(
-            candidate["heldout"]["text"]["bits_per_byte"]
-        ) - float(baseline["heldout"]["text"]["bits_per_byte"])
+    if texts["same_text"] and texts["finite_bits_per_byte"]:
+        from klab.evaluation.text_bits import difference_se
+
+        base_text = baseline["heldout"]["text"]
+        cand_text = candidate["heldout"]["text"]
+        if metric == "loss":
+            result["bits_per_byte_delta"] = float(cand_text["bits_per_byte"]) - float(
+                base_text["bits_per_byte"]
+            )
+        try:
+            se = difference_se(base_text, cand_text)
+        except (TypeError, ValueError, OverflowError) as error:
+            result["bits_per_byte_delta_se_error"] = str(error)
+        else:
+            if se is not None:
+                if math.isfinite(se):
+                    result["bits_per_byte_delta_se"] = se
+                else:
+                    result["bits_per_byte_delta_se_error"] = "nonfinite paired SE"
     return result
 
 
@@ -1441,6 +1461,13 @@ def summarize(
                 f"  verdict: {comparison['verdict']}  Δ {measure} "
                 f"{comparison['heldout_delta']:+.4f}"
             )
+            if "bits_per_byte_delta_se" in comparison:
+                se = comparison["bits_per_byte_delta_se"]
+                if comparison["metric"] == "bits_per_byte":
+                    lines[-1] += f"  paired SE {se:.6f}"
+                else:
+                    delta = comparison["bits_per_byte_delta"]
+                    lines.append(f"  Δ bits/byte {delta:+.6f}  paired SE {se:.6f}")
     leakage = record.get("leakage")
     if leakage:
         lines.append(f"  leakage: {leakage['status']}  (n={leakage.get('n')})")

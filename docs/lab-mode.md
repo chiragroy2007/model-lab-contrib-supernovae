@@ -71,6 +71,16 @@ tokenizer still compare held-out loss (`metric: loss`) and, when text was
 scored, also report `bits_per_byte_delta`. `comparison.heldout_delta` is
 candidate minus baseline in the comparison's metric.
 
+When both arms have matching per-document evidence, the summary also shows
+the paired standard error of the change in bits per byte. The JSON field is
+`comparison.bits_per_byte_delta_se` whether bits per byte is the primary or
+secondary metric. It measures variation across held-out documents and does
+not change the verdict. With fewer than two documents or no per-document
+evidence the field is omitted. Invalid or nonfinite uncertainty estimates
+are reported in `comparison.bits_per_byte_delta_se_error`. If both arms
+provide per-document byte counts, those counts must agree for a text
+comparison. A mismatch fails the `same_text` check.
+
 ## Reusing a baseline
 
 A baseline is reused only from an earlier completed try with the same effective
