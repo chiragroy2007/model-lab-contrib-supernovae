@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -272,6 +273,7 @@ def forward_rows(
 ) -> Iterator[ForwardRows]:
     """Validate skipped/trailing rows and close the reader on every exit path."""
     with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
         reader = _HashingLines(stream)
         with closing(
             iter_jsonl_records(
@@ -282,5 +284,14 @@ def forward_rows(
             # Preserve complete JSON validation even for rows with no kept document.
             for _ in rows:
                 pass
-        if reader.digest.hexdigest() != expected_sha256:
+        # The digest covers consumed bytes. Also detect a rewrite behind the
+        # cursor or a replacement at the path while the file was open.
+        after = os.fstat(stream.fileno())
+        if (
+            reader.digest.hexdigest() != expected_sha256
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or not os.path.samestat(after, path.stat())
+        ):
             raise ValueError("source replay file changed")
