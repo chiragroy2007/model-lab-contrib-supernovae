@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -271,12 +272,26 @@ def forward_rows(
     path: Path, *, max_record_bytes: int | None, expected_sha256: str
 ) -> Iterator[ForwardRows]:
     """Validate skipped/trailing rows and close the reader on every exit path."""
-    with closing(records_from_path(path, max_record_bytes=max_record_bytes)) as rows:
-        yield ForwardRows(rows)
-        # Preserve complete JSON validation even for rows with no kept document.
-        for _ in rows:
-            pass
-    from klab.training.manifest import sha256_file
-
-    if sha256_file(path) != expected_sha256:
-        raise ValueError("source replay file changed")
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        reader = _HashingLines(stream)
+        with closing(
+            iter_jsonl_records(
+                reader, source=str(path), max_record_bytes=max_record_bytes
+            )
+        ) as rows:
+            yield ForwardRows(rows)
+            # Preserve complete JSON validation even for rows with no kept document.
+            for _ in rows:
+                pass
+        # The digest covers consumed bytes. Also detect a rewrite behind the
+        # cursor or a replacement at the path while the file was open.
+        after = os.fstat(stream.fileno())
+        if (
+            reader.digest.hexdigest() != expected_sha256
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or not os.path.samestat(after, path.stat())
+        ):
+            raise ValueError("source replay file changed")
