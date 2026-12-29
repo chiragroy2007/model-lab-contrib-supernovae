@@ -40,6 +40,7 @@ import ast
 import contextlib
 import difflib
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -1082,6 +1083,43 @@ class PythonToolchainAdapter:
                 return str(sibling)
         return shutil.which("ruff")
 
+    def _resolve_pytest(self) -> tuple[list[str], tuple[Path, ...]] | None:
+        """Resolve a working pytest command plus any extra bwrap read-only paths.
+
+        Prefers ``sys.executable -m pytest`` when pytest is importable in the
+        current interpreter, and falls back to an external ``pytest`` executable
+        on ``PATH`` (e.g. when running neural inference in an XPU runtime venv
+        that lacks test tooling) while collecting its venv/interpreter roots so
+        ``bwrap`` can bind-mount them read-only.
+        """
+        if importlib.util.find_spec("pytest") is not None:
+            return ([sys.executable, "-m", "pytest"], ())
+        pytest_bin = shutil.which("pytest")
+        if pytest_bin is None:
+            return None
+        p = Path(pytest_bin)
+        extra: list[Path] = [p]
+        if p.parent.name in ("bin", "Scripts") and p.parent.parent != p.parent:
+            extra.append(p.parent.parent)
+        try:
+            with p.open("rb") as fh:
+                first_line = fh.readline(512).decode("utf-8", errors="ignore").strip()
+            if first_line.startswith("#!"):
+                shebang_parts = first_line[2:].strip().split()
+                if shebang_parts:
+                    interp = Path(shebang_parts[0])
+                    if interp.is_absolute() and interp.exists():
+                        for candidate in (interp, interp.resolve()):
+                            extra.append(candidate)
+                            if (
+                                candidate.parent.name in ("bin", "Scripts")
+                                and candidate.parent.parent != candidate.parent
+                            ):
+                                extra.append(candidate.parent.parent)
+        except OSError:
+            pass
+        return ([pytest_bin], tuple(extra))
+
     def run_checks(
         self,
         worktree_root: Path,
@@ -1216,6 +1254,13 @@ class PythonToolchainAdapter:
                         )
                     )
             elif chk == "pytest":
+                pytest_resolved = self._resolve_pytest()
+                if pytest_resolved is None:
+                    raise ExecutionError(
+                        "pytest executable not found for requested 'pytest' check",
+                        code="TOOLCHAIN_UNAVAILABLE",
+                    )
+                pytest_prefix, pytest_extra_ro = pytest_resolved
                 if sandbox == "bwrap":
                     basetemp_str = "/tmp/pytest-base"
                     cachedir_str = "/tmp/pytest-cache"
@@ -1224,9 +1269,7 @@ class PythonToolchainAdapter:
                     basetemp_str = str(tmp_base / "pytest-base")
                     cachedir_str = str(tmp_base / "pytest-cache")
                 inner_cmd = [
-                    sys.executable,
-                    "-m",
-                    "pytest",
+                    *pytest_prefix,
                     "-q",
                     "-o",
                     f"cache_dir={cachedir_str}",
@@ -1253,6 +1296,7 @@ class PythonToolchainAdapter:
                         inner_cmd,
                         worktree_root=worktree_root,
                         env=run_env,
+                        extra_ro_paths=pytest_extra_ro,
                     )
                     if sandbox == "bwrap"
                     else inner_cmd
@@ -1874,22 +1918,33 @@ class CodeAirlockBackend:
             ]
             return "; ".join(lines)
 
+        def _attach_feedback(exc: ExecutionError, target_str: str) -> None:
+            from klab.ir.workflow import normalize_execution_error_feedback
+
+            exc.normalized_feedback = normalize_execution_error_feedback(  # type: ignore[attr-defined]
+                exc, backend=self.name, op=op, target=target_str
+            ).to_dict()
+
         if op == "GET_SYMBOL":
             if len(args) != 2 or not all(isinstance(a, str) for a in args):
                 raise ExecutionError(
                     "code.GET_SYMBOL requires (path: str, symbol: str)",
                     code="INVALID_ARGS",
                 )
-            rel_path, full_path = _validate_rel_path(
-                self.repo_root,
-                str(args[0]),
-                secret_globs=self.secret_globs,
-                read_only_globs=self.read_only_globs,
-                allow_write=False,
-            )
-            src = full_path.read_text(encoding="utf-8")
-            sym = str(args[1]).strip()
-            start_line, end_line = self.adapter.locate_symbol_span(src, sym)
+            try:
+                rel_path, full_path = _validate_rel_path(
+                    self.repo_root,
+                    str(args[0]),
+                    secret_globs=self.secret_globs,
+                    read_only_globs=self.read_only_globs,
+                    allow_write=False,
+                )
+                src = full_path.read_text(encoding="utf-8")
+                sym = str(args[1]).strip()
+                start_line, end_line = self.adapter.locate_symbol_span(src, sym)
+            except ExecutionError as exc:
+                _attach_feedback(exc, str(args[0]))
+                raise
             snippet = "\n".join(src.splitlines()[start_line - 1 : end_line])
             return f"{rel_path}:{start_line}-{end_line}\n{snippet}"
 
@@ -1898,13 +1953,17 @@ class CodeAirlockBackend:
                 raise ExecutionError(
                     "code.LIST_TESTS requires (path: str)", code="INVALID_ARGS"
                 )
-            rel_path, _full = _validate_rel_path(
-                self.repo_root,
-                str(args[0]),
-                secret_globs=self.secret_globs,
-                read_only_globs=self.read_only_globs,
-                allow_write=False,
-            )
+            try:
+                rel_path, _full = _validate_rel_path(
+                    self.repo_root,
+                    str(args[0]),
+                    secret_globs=self.secret_globs,
+                    read_only_globs=self.read_only_globs,
+                    allow_write=False,
+                )
+            except ExecutionError as exc:
+                _attach_feedback(exc, str(args[0]))
+                raise
             tests = self.adapter.discover_tests(
                 self.repo_root, rel_path, visible_files=self.visible_files()
             )
@@ -1919,19 +1978,23 @@ class CodeAirlockBackend:
             if len(args) == 1 and str(args[0]).strip() and str(args[0]).strip() != ".":
                 raw_target = str(args[0]).strip()
                 # Allow either a file or directory inside the repo (never secrets/escapes).
-                rel_t, full_t = _validate_rel_path(
-                    self.repo_root,
-                    raw_target,
-                    secret_globs=self.secret_globs,
-                    read_only_globs=self.read_only_globs,
-                    allow_write=False,
-                    must_exist=False,
-                )
-                if not full_t.exists():
-                    raise ExecutionError(
-                        f"check target {rel_t!r} does not exist in repository",
-                        code="FILE_NOT_FOUND",
+                try:
+                    rel_t, full_t = _validate_rel_path(
+                        self.repo_root,
+                        raw_target,
+                        secret_globs=self.secret_globs,
+                        read_only_globs=self.read_only_globs,
+                        allow_write=False,
+                        must_exist=False,
                     )
+                    if not full_t.exists():
+                        raise ExecutionError(
+                            f"check target {rel_t!r} does not exist in repository",
+                            code="FILE_NOT_FOUND",
+                        )
+                except ExecutionError as exc:
+                    _attach_feedback(exc, raw_target)
+                    raise
                 target_rel = rel_t
             head_sha = _git_head_sha(self.repo_root)
             outcomes = self._run_in_ephemeral_worktree(
@@ -1955,22 +2018,38 @@ class CodeAirlockBackend:
                 f"code.{op} requires target path as first argument",
                 code="INVALID_ARGS",
             )
-        rel_path, full_path = _validate_rel_path(
-            self.repo_root,
-            str(args[0]),
-            secret_globs=self.secret_globs,
-            read_only_globs=self.read_only_globs,
-            allow_write=True,
-            must_exist=True,
-        )
+        try:
+            rel_path, full_path = _validate_rel_path(
+                self.repo_root,
+                str(args[0]),
+                secret_globs=self.secret_globs,
+                read_only_globs=self.read_only_globs,
+                allow_write=True,
+                must_exist=True,
+            )
+        except ExecutionError as exc:
+            from klab.ir.workflow import normalize_execution_error_feedback
+
+            exc.normalized_feedback = normalize_execution_error_feedback(  # type: ignore[attr-defined]
+                exc, backend=self.name, op=op, target=str(args[0])
+            ).to_dict()
+            raise
         head_sha = _git_head_sha(self.repo_root)
         before_bytes = full_path.read_bytes()
         before_text = before_bytes.decode("utf-8")
         before_blob_sha = _sha256_bytes(before_bytes)
 
-        candidate_text, symbol_name = self._compute_candidate_text(
-            op, args, before_text
-        )
+        try:
+            candidate_text, symbol_name = self._compute_candidate_text(
+                op, args, before_text
+            )
+        except ExecutionError as exc:
+            from klab.ir.workflow import normalize_execution_error_feedback
+
+            exc.normalized_feedback = normalize_execution_error_feedback(  # type: ignore[attr-defined]
+                exc, backend=self.name, op=op, target=rel_path
+            ).to_dict()
+            raise
         candidate_bytes = candidate_text.encode("utf-8")
         after_blob_sha = _sha256_bytes(candidate_bytes)
         unified_diff = "".join(
@@ -2021,6 +2100,8 @@ class CodeAirlockBackend:
         self.last_patch_card = card
 
         if not all_ok:
+            from klab.ir.workflow import normalize_code_check_feedback
+
             failed_names = ", ".join(
                 f"{o.check}({o.summary})" for o in outcomes if not o.ok
             )
@@ -2029,6 +2110,7 @@ class CodeAirlockBackend:
                 code="CHECK_FAILED",
             )
             err.code_patch_card = card.to_dict()  # type: ignore[attr-defined]
+            err.normalized_feedback = normalize_code_check_feedback(card).to_dict()  # type: ignore[attr-defined]
             raise err
 
         return {
