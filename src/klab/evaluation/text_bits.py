@@ -108,7 +108,6 @@ def score_documents(
     # Byte-address memory needs each sequence's own addresses: score one by one.
     batched = loaded.config.model.memory != "byte"
     document_nats = [0.0] * len(documents)
-    total = 0.0
     targets = 0
     short = [i for i, ids in enumerate(encoded) if batched and len(ids) <= window + 1]
     long = sorted(set(range(len(encoded))) - set(short))
@@ -144,7 +143,6 @@ def score_documents(
             document_values = per_document.tolist()
             for row, index in enumerate(short[first : first + batch_size]):
                 document_nats[index] = document_values[row]
-                total += document_nats[index]
             targets += int((y != -100).sum())
         for index in long:
             ids = encoded[index]
@@ -152,9 +150,9 @@ def score_documents(
                 continue
             values, _ = score_tokens(loaded, ids, 1)
             document_nats[index] = -float(values.sum())
-            total += document_nats[index]
             targets += len(values)
     document_bytes = [len(document.encode("utf-8")) for document in documents]
+    total = sum(document_nats)
     text_bytes = sum(document_bytes)
     if not text_bytes:
         raise ValueError("bits per byte needs documents with text")
@@ -187,14 +185,22 @@ def difference_se(
     """
     from klab.probes.metrics import bpb_difference_se
 
-    if scored_a.get("protocol") != scored_b.get("protocol"):
+    if scored_a.get("protocol") != PROTOCOL or scored_b.get("protocol") != PROTOCOL:
         raise ValueError("cannot compare bits per byte across protocols")
-    if scored_a.get("text_sha256") != scored_b.get("text_sha256"):
+    digest = scored_a.get("text_sha256")
+    if (
+        not isinstance(digest, str)
+        or not digest
+        or digest != scored_b.get("text_sha256")
+    ):
         raise ValueError(
-            "paired bits per byte needs the same text: text_sha256 digests differ"
+            "paired bits per byte needs the same text: missing or different text_sha256"
         )
-    if "document_nats" not in scored_a or "document_nats" not in scored_b:
-        return None
+    for score in (scored_a, scored_b):
+        if "document_nats" not in score and "document_bytes" not in score:
+            return None
+        if "document_nats" not in score or "document_bytes" not in score:
+            raise ValueError("incomplete bits per byte document evidence")
     if scored_a["document_bytes"] != scored_b["document_bytes"]:
         raise ValueError("paired bits per byte needs matching document byte counts")
     return bpb_difference_se(
