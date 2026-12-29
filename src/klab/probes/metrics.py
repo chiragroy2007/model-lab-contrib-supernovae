@@ -152,6 +152,23 @@ def ratio_difference_se(
     return float(math.sqrt(windows / (windows - 1) * float((z**2).sum())))
 
 
+def bpb_difference_se(
+    nats_a: Sequence[float],
+    bytes_a: Sequence[int],
+    nats_b: Sequence[float],
+    bytes_b: Sequence[int],
+) -> float | None:
+    """SE of a bits-per-byte difference over paired documents.
+
+    Bits per byte is nats / (ln 2 * bytes), so the paired SE is the
+    nats-per-byte ratio difference SE scaled by 1 / ln 2. None under the same
+    conditions as ``ratio_difference_se``: mismatched shapes, fewer than two
+    paired documents, or no bytes on either side.
+    """
+    se = ratio_difference_se(nats_a, bytes_a, nats_b, bytes_b)
+    return None if se is None else se / math.log(2)
+
+
 def task_mean_difference(
     items_a: Mapping[str, Sequence[float]], items_b: Mapping[str, Sequence[float]]
 ) -> tuple[float, float | None] | None:

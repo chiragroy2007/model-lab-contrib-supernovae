@@ -11,6 +11,10 @@ two runs with different tokenizers scored the same text. Each document is
 scored on its own, after one ``<eos>`` token as context, every token exactly
 once; its own end-of-text is not a target, so the score covers the text's bytes
 and nothing else.
+
+Scorings also keep per-document nats and byte counts, so two runs that scored
+the same text (same digest) can be compared with a paired standard error over
+the shared documents, not just by their aggregate bits per byte.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +107,7 @@ def score_documents(
     encoded = [[start_token, *encode(loaded, document)] for document in documents]
     # Byte-address memory needs each sequence's own addresses: score one by one.
     batched = loaded.config.model.memory != "byte"
-    total = 0.0
+    document_nats = [0.0] * len(documents)
     targets = 0
     short = [i for i, ids in enumerate(encoded) if batched and len(ids) <= window + 1]
     long = sorted(set(range(len(encoded))) - set(short))
@@ -122,22 +127,33 @@ def score_documents(
             x = torch.from_numpy(inputs).to(loaded.device)
             y = torch.from_numpy(labels).to(loaded.device)
             logits = loaded.model(x)
-            loss = functional.cross_entropy(
-                logits.float().flatten(0, 1),
-                y.flatten(),
-                ignore_index=-100,
-                reduction="sum",
+            # Per-document nats first, then summed, so the reported total is
+            # exactly the sum of the per-document evidence. Ignored targets
+            # contribute 0, so a document with no target tokens records 0.0.
+            per_document = (
+                functional.cross_entropy(
+                    logits.float().flatten(0, 1),
+                    y.flatten(),
+                    ignore_index=-100,
+                    reduction="none",
+                )
+                .view(len(rows), width)
+                .sum(dim=1)
             )
-            total += float(loss)
+            document_values = per_document.tolist()
+            for row, index in enumerate(short[first : first + batch_size]):
+                document_nats[index] = document_values[row]
             targets += int((y != -100).sum())
         for index in long:
             ids = encoded[index]
             if len(ids) < 2:
                 continue
             values, _ = score_tokens(loaded, ids, 1)
-            total -= float(values.sum())
+            document_nats[index] = -float(values.sum())
             targets += len(values)
-    text_bytes = sum(len(document.encode("utf-8")) for document in documents)
+    document_bytes = [len(document.encode("utf-8")) for document in documents]
+    total = sum(document_nats)
+    text_bytes = sum(document_bytes)
     if not text_bytes:
         raise ValueError("bits per byte needs documents with text")
     if not math.isfinite(total):
@@ -150,4 +166,46 @@ def score_documents(
         "targets": targets,
         "nats": total,
         "bits_per_byte": total / (math.log(2) * text_bytes),
+        "document_nats": document_nats,
+        "document_bytes": document_bytes,
     }
+
+
+def difference_se(
+    scored_a: Mapping[str, Any], scored_b: Mapping[str, Any]
+) -> float | None:
+    """Paired SE of the bits-per-byte difference between two scorings.
+
+    Both scorings must be of the same text under the same protocol: the
+    ``text_sha256`` digest exists precisely to prove that two runs (even with
+    different tokenizers) scored the same documents, so it is checked here
+    before anything is paired. The shared documents are the paired units, each
+    contributing its nats and its bytes. None when either scoring predates
+    per-document evidence.
+    """
+    from klab.probes.metrics import bpb_difference_se
+
+    if scored_a.get("protocol") != PROTOCOL or scored_b.get("protocol") != PROTOCOL:
+        raise ValueError("cannot compare bits per byte across protocols")
+    digest = scored_a.get("text_sha256")
+    if (
+        not isinstance(digest, str)
+        or not digest
+        or digest != scored_b.get("text_sha256")
+    ):
+        raise ValueError(
+            "paired bits per byte needs the same text: missing or different text_sha256"
+        )
+    for score in (scored_a, scored_b):
+        if "document_nats" not in score and "document_bytes" not in score:
+            return None
+        if "document_nats" not in score or "document_bytes" not in score:
+            raise ValueError("incomplete bits per byte document evidence")
+    if scored_a["document_bytes"] != scored_b["document_bytes"]:
+        raise ValueError("paired bits per byte needs matching document byte counts")
+    return bpb_difference_se(
+        scored_a["document_nats"],
+        scored_a["document_bytes"],
+        scored_b["document_nats"],
+        scored_b["document_bytes"],
+    )
