@@ -397,7 +397,7 @@ class FabricWebState:
                 )
             except (ExecutionError, SyntaxReject, ProvenanceError) as exc:
                 total_ms = (time.perf_counter() - t0) * 1000.0
-                return {
+                err_payload: dict[str, Any] = {
                     "format": "klab-fabric-web-result-v1",
                     "execution_badge": self.execution_badge,
                     "pack_id": pack.pack_id,
@@ -427,6 +427,10 @@ class FabricWebState:
                     },
                     "output": f"Blocked by deterministic kernel ({exc.code}): {exc}",
                 }
+                err_card = getattr(exc, "code_patch_card", None)
+                if isinstance(err_card, Mapping):
+                    err_payload["code_patch_card"] = dict(err_card)
+                return err_payload
 
             total_ms = (time.perf_counter() - t0) * 1000.0
             egress_preview = None
@@ -547,6 +551,47 @@ class FabricWebState:
                         conn.commit()
                     finally:
                         conn.close()
+                elif (
+                    entry is not None
+                    and entry.get("trace", {}).get("plan_diff", {}).get("backend_name")
+                    == "code"
+                ):
+                    code_params = (entry.get("backend_params") or {}).get("code") or {}
+                    repo_root_str = code_params.get("repo_root")
+                    target_rel = entry["trace"]["plan_diff"].get("key_val")
+                    is_seed_pack = bool(
+                        pack.knowledge.code_airlock is not None
+                        and pack.knowledge.code_airlock.seed_files
+                    )
+                    if repo_root_str and target_rel:
+                        repo_resolved = Path(repo_root_str).resolve()
+                        in_sandbox = repo_resolved.is_relative_to(
+                            self.sandbox_dir.resolve()
+                        ) or (".pack_cache" in repo_resolved.parts)
+                        if not (is_seed_pack and in_sandbox):
+                            return {
+                                "format": "klab-fabric-apply-v1",
+                                "execution_badge": self.execution_badge,
+                                "status": "BLOCKED:SIMULATION_RESTRICTED_TO_SANDBOX",
+                                "error_code": "SIMULATION_RESTRICTED_TO_SANDBOX",
+                                "error": (
+                                    "simulate_concurrent_mutation is restricted to sandboxed "
+                                    "seed_files/.pack_cache code repositories"
+                                ),
+                                "plan_hash": plan_hash,
+                                "output": "Simulation refused: external repo_root is protected.",
+                            }
+                        target_fp = (repo_resolved / str(target_rel)).resolve()
+                        if (
+                            target_fp.is_file()
+                            and not target_fp.is_symlink()
+                            and target_fp.is_relative_to(repo_resolved)
+                        ):
+                            target_fp.write_text(
+                                target_fp.read_text(encoding="utf-8")
+                                + "\n# simulated concurrent edit\n",
+                                encoding="utf-8",
+                            )
             try:
                 res = apply_fabric_plan(
                     session_path=self.session_path,
