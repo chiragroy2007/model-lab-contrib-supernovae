@@ -22,8 +22,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import numpy as np
 
@@ -140,8 +141,9 @@ def score_documents(
                 .view(len(rows), width)
                 .sum(dim=1)
             )
+            document_values = per_document.tolist()
             for row, index in enumerate(short[first : first + batch_size]):
-                document_nats[index] = float(per_document[row])
+                document_nats[index] = document_values[row]
                 total += document_nats[index]
             targets += int((y != -100).sum())
         for index in long:
@@ -193,6 +195,8 @@ def difference_se(
         )
     if "document_nats" not in scored_a or "document_nats" not in scored_b:
         return None
+    if scored_a["document_bytes"] != scored_b["document_bytes"]:
+        raise ValueError("paired bits per byte needs matching document byte counts")
     return bpb_difference_se(
         scored_a["document_nats"],
         scored_a["document_bytes"],

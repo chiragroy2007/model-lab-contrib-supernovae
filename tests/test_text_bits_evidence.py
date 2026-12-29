@@ -76,3 +76,12 @@ def test_difference_se_without_document_evidence_is_none() -> None:
 def test_difference_se_of_a_scoring_with_itself_is_zero() -> None:
     a = _scoring([4.0, 2.0], [2, 2])
     assert text_bits.difference_se(a, a) == 0.0
+
+
+def test_difference_se_rejects_mismatched_document_boundaries() -> None:
+    digest = text_bits.text_digest(["a\0b", "c", "hello"])
+    assert digest == text_bits.text_digest(["a", "b\0c", "hello"])
+    a = _scoring([4.0, 2.0, 5.0], [3, 1, 5], digest=digest)
+    b = _scoring([3.0, 3.0, 5.0], [1, 3, 5], digest=digest)
+    with pytest.raises(ValueError, match="matching document byte counts"):
+        text_bits.difference_se(a, b)
