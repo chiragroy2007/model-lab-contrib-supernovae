@@ -65,3 +65,15 @@ def test_forward_rows_enforces_record_byte_cap(tmp_path):
         forward_rows(path, max_record_bytes=32, expected_sha256=digest) as rows,
     ):
         assert rows.get(1).value == {"id": 1}
+
+
+def test_forward_rows_detects_replacement_after_read(tmp_path):
+    path, digest = _write_source(tmp_path, b'{"id": 1}\n')
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_bytes(b'{"id": 2}\n')
+    with (
+        pytest.raises(ValueError, match="source replay file changed"),
+        forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows,
+    ):
+        assert rows.get(1).value == {"id": 1}
+        replacement.replace(path)
