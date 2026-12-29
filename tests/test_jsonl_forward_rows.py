@@ -17,16 +17,14 @@ def _write_source(tmp_path: Path, raw: bytes) -> tuple[Path, str]:
 
 
 def test_forward_rows_verifies_hash_without_second_file_read(tmp_path, monkeypatch):
-    import klab.training.manifest as manifest
+    from klab.training import manifest
 
     def forbidden(*args, **kwargs):
         raise AssertionError("sha256_file must not be called during replay")
 
     monkeypatch.setattr(manifest, "sha256_file", forbidden)
     path, digest = _write_source(tmp_path, b'{"id": 1}\n{"id": 2}\n')
-    with forward_rows(
-        path, max_record_bytes=None, expected_sha256=digest
-    ) as rows:
+    with forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows:
         assert rows.get(1).value == {"id": 1}
         assert rows.get(2).value == {"id": 2}
 
@@ -36,36 +34,34 @@ def test_forward_rows_hash_covers_blank_lines_and_trailing_bytes(tmp_path):
     # Ordinals are non-decreasing: get(3) jumps over record 2, which the drain
     # loop and the in-pass digest must still cover before the clean exit.
     path, digest = _write_source(tmp_path, b'{"id": 1}\n\n{"id": 2}\n{"id": 3}')
-    with forward_rows(
-        path, max_record_bytes=None, expected_sha256=digest
-    ) as rows:
+    with forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows:
         assert rows.get(1).value == {"id": 1}
         assert rows.get(3).value == {"id": 3}
 
 
 def test_forward_rows_rejects_changed_source(tmp_path):
     path, _ = _write_source(tmp_path, b'{"id": 1}\n')
-    with pytest.raises(ValueError, match="source replay file changed"):
-        with forward_rows(
-            path, max_record_bytes=None, expected_sha256="0" * 64
-        ) as rows:
-            assert rows.get(1).value == {"id": 1}
+    with (
+        pytest.raises(ValueError, match="source replay file changed"),
+        forward_rows(path, max_record_bytes=None, expected_sha256="0" * 64) as rows,
+    ):
+        assert rows.get(1).value == {"id": 1}
 
 
 def test_forward_rows_still_validates_unrequested_malformed_row(tmp_path):
     path, digest = _write_source(tmp_path, b'{"id": 1}\n{"id": not json\n')
-    with pytest.raises(ValueError, match="malformed JSON"):
-        with forward_rows(
-            path, max_record_bytes=None, expected_sha256=digest
-        ) as rows:
-            assert rows.get(1).value == {"id": 1}
+    with (
+        pytest.raises(ValueError, match="malformed JSON"),
+        forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows,
+    ):
+        assert rows.get(1).value == {"id": 1}
 
 
 def test_forward_rows_enforces_record_byte_cap(tmp_path):
     raw = b'{"id": 1}\n{"pad": "' + b"x" * 64 + b'"}\n'
     path, digest = _write_source(tmp_path, raw)
-    with pytest.raises(ValueError, match="JSONL record-byte cap exceeded"):
-        with forward_rows(
-            path, max_record_bytes=32, expected_sha256=digest
-        ) as rows:
-            assert rows.get(1).value == {"id": 1}
+    with (
+        pytest.raises(ValueError, match="JSONL record-byte cap exceeded"),
+        forward_rows(path, max_record_bytes=32, expected_sha256=digest) as rows,
+    ):
+        assert rows.get(1).value == {"id": 1}
