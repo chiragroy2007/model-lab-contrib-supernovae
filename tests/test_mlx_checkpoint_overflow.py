@@ -36,7 +36,9 @@ def test_strict_json_rejects_overflow_with_the_offending_literal(
 
 
 def test_strict_json_accepts_finite_floats(tmp_path: Path) -> None:
-    path = _write_state(tmp_path, '{"a": 2.5, "b": 1e-3, "c": 3, "d": 1.7976931348623157e308}')
+    path = _write_state(
+        tmp_path, '{"a": 2.5, "b": 1e-3, "c": 3, "d": 1.7976931348623157e308}'
+    )
     state = strict_json(path)
     assert state == {
         "a": 2.5,
