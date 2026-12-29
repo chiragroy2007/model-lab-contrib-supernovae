@@ -52,6 +52,7 @@ import tarfile
 import tempfile
 import textwrap
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -81,6 +82,161 @@ DEFAULT_READ_ONLY_GLOBS: tuple[str, ...] = (
 )
 DEFAULT_CHECKS: tuple[str, ...] = ("syntax", "pytest")
 DEFAULT_TIMEOUT_S: float = 15.0
+
+PATCH_HANDLE_PREFIX: str = "patch:"
+_PATCH_HANDLE_RE = re.compile(r"^patch:([0-9a-f]{16})$")
+PATCH_FENCE_OPEN: str = "<|patch|>"
+PATCH_FENCE_CLOSE: str = "<|/patch|>"
+
+
+def extract_fenced_patch_body(text: str) -> str:
+    """Extract raw multi-line code strictly between ``<|patch|>`` and ``<|/patch|>``.
+
+    Fails closed with ``ExecutionError(code="PATCH_FENCE_INVALID")`` when either
+    delimiter is missing, duplicated, out of order, or encloses only whitespace.
+    Preserves internal indentation and embedded quotes verbatim.
+    """
+    raw = str(text)
+    if raw.count(PATCH_FENCE_OPEN) != 1 or raw.count(PATCH_FENCE_CLOSE) != 1:
+        raise ExecutionError(
+            f"expected exactly one {PATCH_FENCE_OPEN}...{PATCH_FENCE_CLOSE} block",
+            code="PATCH_FENCE_INVALID",
+        )
+    start = raw.find(PATCH_FENCE_OPEN) + len(PATCH_FENCE_OPEN)
+    end = raw.find(PATCH_FENCE_CLOSE)
+    if end < start:
+        raise ExecutionError(
+            f"{PATCH_FENCE_CLOSE} appeared before {PATCH_FENCE_OPEN}",
+            code="PATCH_FENCE_INVALID",
+        )
+    body = raw[start:end].replace("\r\n", "\n")
+    body = body.removeprefix("\n")
+    body = body.removesuffix("\n")
+    if not body.strip():
+        raise ExecutionError(
+            f"{PATCH_FENCE_OPEN}...{PATCH_FENCE_CLOSE} block is empty",
+            code="PATCH_FENCE_INVALID",
+        )
+    return body
+
+
+class PatchPayloadStore:
+    """Content-addressed store mapping ``patch:<sha16>`` handles to raw source bodies.
+
+    Decouples multi-line source code (with arbitrary single/double quotes and
+    docstrings) from flat-SSA string literals while verifying SHA-256 integrity
+    on every read. When ``store_dir`` is set, payloads are persisted atomically
+    on disk and re-hashed on read so cross-process ``apply`` / Cold-Resume works
+    and any on-disk tampering fails closed with ``PATCH_PAYLOAD_TAMPERED``.
+    """
+
+    def __init__(self, store_dir: Path | str | None = None) -> None:
+        self._store_dir: Path | None = (
+            Path(store_dir).resolve() if store_dir is not None else None
+        )
+        self._mem: dict[str, str] = {}
+
+    @property
+    def store_dir(self) -> Path | None:
+        return self._store_dir
+
+    def put(self, raw_body: str) -> str:
+        """Normalize CRLF -> LF, store verbatim UTF-8 body, return ``patch:<sha16>``."""
+        if not isinstance(raw_body, str):
+            raise TypeError("patch payload body must be a str")
+        body = raw_body.replace("\r\n", "\n")
+        if not body.strip():
+            raise ValueError("patch payload body must be non-empty")
+        raw_bytes = body.encode("utf-8")
+        sha16 = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        handle = f"{PATCH_HANDLE_PREFIX}{sha16}"
+        self._mem[sha16] = body
+        if self._store_dir is not None:
+            self._store_dir.mkdir(parents=True, exist_ok=True)
+            dest = self._store_dir / f"{sha16}.patch"
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".klab-patch-", dir=str(self._store_dir)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(tmp_fd, 0o600)
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    fh.write(raw_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, dest)
+                with contextlib.suppress(OSError):
+                    dir_fd = os.open(str(self._store_dir), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return handle
+
+    def get(self, handle: str) -> str:
+        """Resolve ``patch:<sha16>`` and verify SHA-256 digest on every read."""
+        m = _PATCH_HANDLE_RE.match(str(handle).strip())
+        if m is None:
+            raise ExecutionError(
+                f"invalid or missing patch payload handle: {handle!r}",
+                code="PATCH_PAYLOAD_MISSING",
+            )
+        expected_sha16 = m.group(1)
+        body: str | None = None
+        if self._store_dir is not None:
+            fp = self._store_dir / f"{expected_sha16}.patch"
+            if fp.is_file():
+                try:
+                    body = fp.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ExecutionError(
+                        f"corrupted patch payload on disk for {handle!r}: {exc}",
+                        code="PATCH_PAYLOAD_TAMPERED",
+                    ) from exc
+            elif expected_sha16 in self._mem:
+                body = self._mem[expected_sha16]
+        else:
+            body = self._mem.get(expected_sha16)
+
+        if body is None:
+            raise ExecutionError(
+                f"patch payload {handle!r} not found in store",
+                code="PATCH_PAYLOAD_MISSING",
+            )
+        actual_sha16 = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+        if actual_sha16 != expected_sha16:
+            raise ExecutionError(
+                f"patch payload {handle!r} digest mismatch (got {actual_sha16!r})",
+                code="PATCH_PAYLOAD_TAMPERED",
+            )
+        return body
+
+    def has(self, handle: str) -> bool:
+        m = _PATCH_HANDLE_RE.match(str(handle).strip())
+        if m is None:
+            return False
+        sha16 = m.group(1)
+        if (
+            self._store_dir is not None
+            and (self._store_dir / f"{sha16}.patch").is_file()
+        ):
+            return True
+        return sha16 in self._mem
+
+    def discard(self, handle: str) -> None:
+        """Remove a rejected/ephemeral payload handle from memory and disk."""
+        m = _PATCH_HANDLE_RE.match(str(handle).strip())
+        if m is None:
+            return
+        sha16 = m.group(1)
+        self._mem.pop(sha16, None)
+        if self._store_dir is not None:
+            with contextlib.suppress(OSError):
+                (self._store_dir / f"{sha16}.patch").unlink(missing_ok=True)
+
 
 _TOOLCHAIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _VALID_PYTHON_CHECKS: frozenset[str] = frozenset({"syntax", "ruff", "pytest"})
@@ -819,6 +975,12 @@ class PythonToolchainAdapter:
 
     name: str = "python"
 
+    def __init__(self) -> None:
+        self._rev_graph_cache: dict[
+            str,
+            tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]],
+        ] = {}
+
     @staticmethod
     def _build_test_lookup(
         repo_root: Path, visible_files: Sequence[str]
@@ -1027,49 +1189,226 @@ class PythonToolchainAdapter:
             f"symbol {sym!r} not found in source file", code="SYMBOL_NOT_FOUND"
         )
 
+    @staticmethod
+    def _module_name_for_path(rel_path: str) -> str:
+        p = PurePosixPath(rel_path)
+        parts = list(p.with_suffix("").parts)
+        if parts and parts[0] == "src":
+            parts = parts[1:]
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+        return ".".join(parts)
+
+    @staticmethod
+    def _extract_imported_modules(source_text: str, rel_path: str) -> frozenset[str]:
+        """Extract imported dotted module paths, resolving relative imports cleanly."""
+        try:
+            tree = ast.parse(source_text)
+        except SyntaxError:
+            return frozenset()
+        mod_name = PythonToolchainAdapter._module_name_for_path(rel_path)
+        is_pkg_init = PurePosixPath(rel_path).name == "__init__.py"
+        pkg_parts = (
+            mod_name.split(".")
+            if (is_pkg_init and mod_name)
+            else (mod_name.split(".")[:-1] if mod_name else [])
+        )
+        out: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    out.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    up = node.level - 1
+                    base = (
+                        pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                    )
+                    base_mod = ".".join(
+                        [*base, *([node.module] if node.module else [])]
+                    )
+                else:
+                    base_mod = node.module or ""
+                if base_mod:
+                    out.add(base_mod)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            out.add(f"{base_mod}.{alias.name}")
+                else:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            out.add(alias.name)
+        return frozenset(out)
+
+    @staticmethod
+    def _is_test_path(rel_path: str) -> bool:
+        rp = PurePosixPath(rel_path)
+        if not rel_path.endswith(".py"):
+            return False
+        if rp.name in ("__init__.py", "conftest.py"):
+            return False
+        return rp.name.startswith("test_") or rp.name.endswith("_test.py")
+
+    def _build_reverse_import_graph(
+        self, repo_root: Path, visible_files: Sequence[str]
+    ) -> tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]]:
+        """Build (and content-cache) cycle-safe reverse-import graph across visible ``.py`` files.
+
+        Keyed strictly by the content digest of visible ``.py`` files (independent of
+        ``repo_root``) so consecutive ephemeral worktree checks reuse the parsed graph.
+        """
+        py_files = [rel for rel in sorted(visible_files) if rel.endswith(".py")]
+        hasher = hashlib.sha256()
+        file_sources: list[tuple[str, str]] = []
+        for rel in py_files:
+            fp = repo_root / rel
+            if not fp.is_file():
+                hasher.update(f"{rel}:missing\n".encode())
+                continue
+            try:
+                raw = fp.read_bytes()
+            except OSError:
+                hasher.update(f"{rel}:err\n".encode())
+                continue
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(raw)
+            hasher.update(b"\x00")
+            file_sources.append((rel, raw.decode("utf-8", errors="replace")))
+        cache_key = hasher.hexdigest()
+        cached = self._rev_graph_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        reverse_imports: dict[str, set[str]] = {}
+        file_imports: dict[str, frozenset[str]] = {}
+        mod_to_rel: dict[str, str] = {}
+        for rel, src in file_sources:
+            mod = self._module_name_for_path(rel)
+            if mod:
+                mod_to_rel[mod] = rel
+            imported = self._extract_imported_modules(src, rel)
+            file_imports[rel] = imported
+            for imp in imported:
+                reverse_imports.setdefault(imp, set()).add(rel)
+
+        result = (reverse_imports, file_imports, mod_to_rel)
+        if len(self._rev_graph_cache) >= 8:
+            self._rev_graph_cache.clear()
+        self._rev_graph_cache[cache_key] = result
+        return result
+
     def discover_tests(
         self, repo_root: Path, target_path: str, *, visible_files: Sequence[str]
     ) -> tuple[str, ...]:
         norm = target_path.strip().lstrip("/")
         p = PurePosixPath(norm)
-        stem = p.stem
         if p.name.startswith("test_") or p.name.endswith("_test.py"):
             return (norm,) if norm in visible_files else ()
 
-        # Build dotted module hints (stripping leading src/ if present).
-        parts = list(p.with_suffix("").parts)
-        if parts and parts[0] == "src":
-            parts = parts[1:]
-        dotted = ".".join(parts) if parts else stem
+        reverse_imports, file_imports, _mod_to_rel = self._build_reverse_import_graph(
+            repo_root, visible_files
+        )
+
+        # Cycle-safe, depth-bounded BFS over reverse imports starting from target_path.
+        # Do not fan out transitively *through* package __init__.py re-exports into
+        # unrelated downstream modules (direct package-importing tests still match).
+        max_depth = 3
+        affected_files: set[str] = {norm}
+        queue: deque[tuple[str, int]] = deque([(norm, 0)])
+        while queue:
+            cur, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
+            cur_mod = self._module_name_for_path(cur)
+            candidates: set[str] = set()
+            if cur_mod:
+                candidates.update(reverse_imports.get(cur_mod, ()))
+            for dep_rel in sorted(candidates):
+                if dep_rel not in affected_files:
+                    affected_files.add(dep_rel)
+                    dep_name = PurePosixPath(dep_rel).name
+                    if not self._is_test_path(dep_rel) and dep_name != "__init__.py":
+                        queue.append((dep_rel, depth + 1))
+
+        affected_mods = {
+            self._module_name_for_path(rel)
+            for rel in affected_files
+            if self._module_name_for_path(rel)
+            and PurePosixPath(rel).name != "__init__.py"
+        }
+        # Only include package __init__ modules when a test explicitly imports the
+        # package top-level (avoid pulling an entire monorepo via __init__ re-exports
+        # unless target itself IS __init__.py or has zero direct/transitive module hits).
+        init_mods = {
+            self._module_name_for_path(rel)
+            for rel in affected_files
+            if self._module_name_for_path(rel)
+            and PurePosixPath(rel).name == "__init__.py"
+        }
+        # Collect top-level symbols defined in target_path so tests importing a
+        # re-exported symbol via package __init__ (e.g. ``from pkg import foo``)
+        # are included cleanly without fanning out to unrelated sibling submodules.
+        init_reexport_targets: set[str] = set()
+        if init_mods:
+            target_fp = repo_root / norm
+            if target_fp.is_file():
+                try:
+                    t_tree = ast.parse(
+                        target_fp.read_text(encoding="utf-8", errors="replace")
+                    )
+                    target_syms: set[str] = set()
+                    for node in t_tree.body:
+                        if isinstance(
+                            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                        ):
+                            target_syms.add(node.name)
+                        elif isinstance(node, ast.Assign):
+                            for tgt in node.targets:
+                                if isinstance(tgt, ast.Name):
+                                    target_syms.add(tgt.id)
+                        elif isinstance(node, ast.AnnAssign) and isinstance(
+                            node.target, ast.Name
+                        ):
+                            target_syms.add(node.target.id)
+                    for imod in init_mods:
+                        for sym in target_syms:
+                            init_reexport_targets.add(f"{imod}.{sym}")
+                except OSError, SyntaxError:
+                    pass
+        affected_stems = {
+            PurePosixPath(rel).stem
+            for rel in affected_files
+            if PurePosixPath(rel).stem and PurePosixPath(rel).stem != "__init__"
+        }
 
         matched: list[str] = []
         for rel in sorted(visible_files):
-            if not rel.endswith(".py") or rel == norm:
+            if rel == norm or not self._is_test_path(rel):
+                continue
+            if rel in affected_files:
+                matched.append(rel)
                 continue
             rp = PurePosixPath(rel)
-            is_test_file = (
-                rp.name.startswith("test_")
-                or rp.name.endswith("_test.py")
-                or "tests" in rp.parts
-            )
-            if not is_test_file or rp.name == "__init__.py" or rp.name == "conftest.py":
-                continue
-            if (
-                rp.name == f"test_{stem}.py"
-                or rp.name == f"{stem}_test.py"
-                or rp.name.startswith(f"test_{stem}_")
+            if any(
+                rp.name == f"test_{st}.py"
+                or rp.name == f"{st}_test.py"
+                or rp.name.startswith(f"test_{st}_")
+                for st in affected_stems
             ):
                 matched.append(rel)
                 continue
-            fp = repo_root / rel
-            if fp.is_file():
-                try:
-                    imported = _extract_imported_names(
-                        fp.read_text(encoding="utf-8", errors="replace")
-                    )
-                except OSError:
+            imp = file_imports.get(rel, frozenset())
+            if (affected_mods and not imp.isdisjoint(affected_mods)) or (
+                init_reexport_targets and not imp.isdisjoint(init_reexport_targets)
+            ):
+                matched.append(rel)
+        if not matched and init_mods:
+            for rel in sorted(visible_files):
+                if rel == norm or not self._is_test_path(rel):
                     continue
-                if (dotted and dotted in imported) or (stem and stem in imported):
+                imp = file_imports.get(rel, frozenset())
+                if not imp.isdisjoint(init_mods):
                     matched.append(rel)
         return tuple(dict.fromkeys(matched))
 
@@ -1129,6 +1468,7 @@ class PythonToolchainAdapter:
         env: Mapping[str, str],
         timeout_s: float,
         sandbox: Literal["bwrap", "none"] = "none",
+        explicit_pytest_target: bool = False,
     ) -> tuple[CheckOutcome, ...]:
         norm_checks = tuple(str(c).strip().lower() for c in checks if str(c).strip())
         for chk in norm_checks:
@@ -1277,7 +1617,9 @@ class PythonToolchainAdapter:
                 ]
                 if target:
                     tp = worktree_root / target
-                    if tp.is_dir() or (
+                    if explicit_pytest_target:
+                        inner_cmd.extend(["-o", "python_files=*.py", target])
+                    elif tp.is_dir() or (
                         tp.is_file()
                         and (
                             tp.name.startswith("test_") or tp.name.endswith("_test.py")
@@ -1315,18 +1657,34 @@ class PythonToolchainAdapter:
                         if ln.strip():
                             last_line = ln.strip()
                             break
+                    empty_oracle = False
+                    if explicit_pytest_target:
+                        # Parse ONLY pytest's final summary line so warnings or print output
+                        # emitting "1 passed" on a skipped-only oracle cannot spoof a pass.
+                        passed_match = re.search(r"\b(\d+)\s+passed\b", last_line)
+                        if proc.returncode == 5 or (
+                            ok
+                            and (passed_match is None or int(passed_match.group(1)) < 1)
+                        ):
+                            ok = False
+                            empty_oracle = True
+                    if empty_oracle:
+                        summary_str = (
+                            f"HIDDEN_ORACLE_EMPTY: no tests passed in {target}"
+                        )
+                    else:
+                        summary_str = last_line or (
+                            "pytest pass"
+                            if ok
+                            else f"pytest failed (rc={proc.returncode})"
+                        )
                     outcomes.append(
                         CheckOutcome(
                             check="pytest",
                             ok=ok,
                             returncode=int(proc.returncode),
                             duration_ms=dt_ms,
-                            summary=last_line
-                            or (
-                                "pytest pass"
-                                if ok
-                                else f"pytest failed (rc={proc.returncode})"
-                            ),
+                            summary=summary_str,
                             stdout=_truncate_output(proc.stdout.strip()),
                             stderr=_truncate_output(proc.stderr.strip()),
                             target=target or ".",
@@ -1533,6 +1891,8 @@ class CodeAirlockBackend:
         secret_globs: Sequence[str] = DEFAULT_SECRET_GLOBS,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         allow_unsandboxed_checks: bool = False,
+        payload_store: PatchPayloadStore | None = None,
+        payload_store_dir: Path | str | None = None,
     ) -> None:
         root = Path(repo_root).resolve()
         if not root.is_dir():
@@ -1554,6 +1914,18 @@ class CodeAirlockBackend:
         if self.timeout_s <= 0.0:
             raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
         self.allow_unsandboxed_checks: bool = bool(allow_unsandboxed_checks)
+        if payload_store is not None:
+            self.payload_store: PatchPayloadStore = payload_store
+        else:
+            self.payload_store = PatchPayloadStore(store_dir=payload_store_dir)
+        if (
+            self.payload_store.store_dir is not None
+            and self.payload_store.store_dir.resolve().is_relative_to(self.repo_root)
+        ):
+            raise ValueError(
+                "payload_store_dir must be outside repo_root so patch payloads "
+                f"never appear in visible_files(): {self.payload_store.store_dir}"
+            )
         # Ensure repo is a real git repo with HEAD immediately.
         _git_head_sha(self.repo_root)
         self.last_patch_card: CodePatchCard | None = None
@@ -1663,6 +2035,8 @@ class CodeAirlockBackend:
                 )
             symbol = str(args[1]).strip()
             new_body = str(args[2])
+            if new_body.strip().startswith(PATCH_HANDLE_PREFIX):
+                new_body = self.payload_store.get(new_body.strip())
             if not new_body.strip():
                 raise ExecutionError(
                     "code.PROPOSE_PATCH new_body must be non-empty",
@@ -1704,8 +2078,14 @@ class CodeAirlockBackend:
         rel_path: str | None = None,
         candidate_bytes: bytes | None = None,
         target: str | None = None,
+        checks_override: Sequence[str] | None = None,
+        extra_ephemeral_files: Mapping[str, bytes] | None = None,
+        explicit_pytest_target: bool = False,
     ) -> tuple[CheckOutcome, ...]:
-        needs_code_exec = any(chk not in _STATIC_CHECKS for chk in self.checks)
+        active_checks = (
+            tuple(checks_override) if checks_override is not None else self.checks
+        )
+        needs_code_exec = any(chk not in _STATIC_CHECKS for chk in active_checks)
         bwrap_ok = is_bwrap_sandbox_available()
         if needs_code_exec and not bwrap_ok and not self.allow_unsandboxed_checks:
             raise ExecutionError(
@@ -1851,18 +2231,39 @@ class CodeAirlockBackend:
                     )
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(candidate_bytes)
+            if extra_ephemeral_files:
+                for extra_rel, extra_bytes in sorted(extra_ephemeral_files.items()):
+                    extra_norm = str(extra_rel).strip().lstrip("/")
+                    if (
+                        not extra_norm
+                        or ".." in PurePosixPath(extra_norm).parts
+                        or "\x00" in extra_norm
+                    ):
+                        raise ExecutionError(
+                            f"invalid ephemeral file path: {extra_rel!r}",
+                            code="PATH_ESCAPE_DENIED",
+                        )
+                    extra_dest = (wt_resolved / extra_norm).resolve()
+                    if not extra_dest.is_relative_to(wt_resolved):
+                        raise ExecutionError(
+                            f"ephemeral file escapes worktree root: {extra_rel!r}",
+                            code="PATH_ESCAPE_DENIED",
+                        )
+                    extra_dest.parent.mkdir(parents=True, exist_ok=True)
+                    extra_dest.write_bytes(extra_bytes)
             if isinstance(self.adapter, PythonToolchainAdapter):
                 return self.adapter.run_checks(
                     wt_resolved,
-                    checks=self.checks,
+                    checks=active_checks,
                     target=target,
                     env=env,
                     timeout_s=self.timeout_s,
                     sandbox=sandbox_mode,
+                    explicit_pytest_target=explicit_pytest_target,
                 )
             return self.adapter.run_checks(
                 wt_resolved,
-                checks=self.checks,
+                checks=active_checks,
                 target=target,
                 env=env,
                 timeout_s=self.timeout_s,
@@ -2193,16 +2594,104 @@ class CodeAirlockBackend:
         return f"{rel_path}@{verified_sha[:16]}"
 
 
+def verify_patch_with_hidden_oracles(
+    backend: CodeAirlockBackend,
+    *,
+    op: str,
+    args: tuple[int | float | str, ...],
+    hidden_test_files: Mapping[str, str],
+) -> tuple[bool, tuple[CheckOutcome, ...]]:
+    """Verify a candidate code patch against BOTH visible checks and hidden oracle tests.
+
+    ``hidden_test_files`` are never written to ``backend.repo_root`` and never
+    exposed through ``visible_files()``, ``FIND_SYMBOL``, ``GET_SYMBOL``, or
+    ``LIST_TESTS``. They are materialized strictly inside a fresh ephemeral
+    worktree under the same OS sandbox so reward-hacked patches that pass only
+    visible tests are rejected loudly.
+    """
+    if not hidden_test_files:
+        raise ValueError("hidden_test_files must contain at least one oracle test file")
+    if op not in backend.mutating_ops:
+        raise ExecutionError(f"code.{op} is not a mutating op", code="UNKNOWN_OP")
+    if not args or not isinstance(args[0], str):
+        raise ExecutionError(
+            f"code.{op} requires target path as first argument",
+            code="INVALID_ARGS",
+        )
+    rel_path, full_path = _validate_rel_path(
+        backend.repo_root,
+        str(args[0]),
+        secret_globs=backend.secret_globs,
+        read_only_globs=backend.read_only_globs,
+        allow_write=True,
+        must_exist=True,
+    )
+    head_sha = _git_head_sha(backend.repo_root)
+    before_text = full_path.read_bytes().decode("utf-8")
+    candidate_text, _sym = backend._compute_candidate_text(op, args, before_text)
+    candidate_bytes = candidate_text.encode("utf-8")
+
+    # 1. Visible checks inside a clean ephemeral worktree (no hidden tests visible).
+    visible_outcomes = backend._run_in_ephemeral_worktree(
+        head_sha=head_sha,
+        rel_path=rel_path,
+        candidate_bytes=candidate_bytes,
+        target=rel_path,
+    )
+    visible_ok = all(o.ok for o in visible_outcomes)
+
+    # 2. Hidden oracle pytest inside a separate ephemeral worktree.
+    ephemeral_hidden: dict[str, bytes] = {}
+    oracle_paths: list[str] = []
+    for raw_rel, content in sorted(hidden_test_files.items()):
+        raw_str = str(raw_rel).strip()
+        if (
+            not raw_str
+            or raw_str.startswith(("/", "\\"))
+            or not raw_str.endswith(".py")
+            or "\x00" in raw_str
+            or any(seg in ("", ".", "..", ".git") for seg in raw_str.split("/"))
+        ):
+            raise ValueError(
+                f"hidden oracle file must be a safe relative .py path: {raw_rel!r}"
+            )
+        ephemeral_hidden[raw_str] = str(content).encode("utf-8")
+        oracle_paths.append(raw_str)
+
+    hidden_outcomes: list[CheckOutcome] = []
+    for oracle_rel in oracle_paths:
+        raw_out = backend._run_in_ephemeral_worktree(
+            head_sha=head_sha,
+            rel_path=rel_path,
+            candidate_bytes=candidate_bytes,
+            target=oracle_rel,
+            checks_override=("pytest",),
+            extra_ephemeral_files=ephemeral_hidden,
+            explicit_pytest_target=True,
+        )
+        for o in raw_out:
+            hidden_outcomes.append(
+                replace(o, check="hidden_oracle_pytest", target=oracle_rel)
+            )
+    hidden_ok = bool(hidden_outcomes) and all(o.ok for o in hidden_outcomes)
+    all_outcomes = (*visible_outcomes, *hidden_outcomes)
+    return (visible_ok and hidden_ok), all_outcomes
+
+
 __all__ = [
     "BUILTIN_TOOLCHAINS",
     "DEFAULT_CHECKS",
     "DEFAULT_READ_ONLY_GLOBS",
     "DEFAULT_SECRET_GLOBS",
     "DEFAULT_TIMEOUT_S",
+    "PATCH_FENCE_CLOSE",
+    "PATCH_FENCE_OPEN",
+    "PATCH_HANDLE_PREFIX",
     "TOOLCHAIN_ENTRY_POINT_GROUP",
     "CheckOutcome",
     "CodeAirlockBackend",
     "CodePatchCard",
+    "PatchPayloadStore",
     "PythonToolchainAdapter",
     "SymbolEntry",
     "ToolchainAdapter",
@@ -2210,6 +2699,8 @@ __all__ = [
     "ToolchainSpec",
     "build_toolchain",
     "discover_toolchains",
+    "extract_fenced_patch_body",
     "is_bwrap_sandbox_available",
     "materialize_seed_git_repo",
+    "verify_patch_with_hidden_oracles",
 ]
