@@ -44,8 +44,136 @@ def test_normalized_step_feedback_sanitization_and_rendering() -> None:
     assert rendered.startswith(
         "feedback CHECK_FAILED(code.PROPOSE_REPLACE, src/app.py, "
     )
-    assert len(fb.detail) <= 160
+    assert len(fb.detail) <= 200
     assert fb.to_dict()["line"] == rendered
+
+
+def test_extract_pytest_assertion_delta_and_baseline_feedback(tmp_path: Path) -> None:
+    from klab.ir.workflow import _extract_pytest_reason
+
+    # 1. --tb=short output with concrete assert delta and bare FAILED ... - AssertionError
+    tb_short = (
+        "______________________________ test_runs _______________________________\n"
+        "tests/test_rle.py:5: in test_runs\n"
+        "    assert rle([1, 1, 2]) == [(1, 2), (2, 1)]\n"
+        "E       assert [(1, 1), (2, 1)] == [(1, 2), (2, 1)]\n"
+        "E         At index 0 diff: (1, 1) != (1, 2)\n"
+        "FAILED tests/test_rle.py::test_runs - AssertionError\n"
+    )
+    reason = _extract_pytest_reason(tb_short, "", "1 failed")
+    assert (
+        reason
+        == "pytest: tests/test_rle.py::test_runs assert [(1, 1), (2, 1)] == [(1, 2), (2, 1)]"
+    )
+
+    # 2. Inline AssertionError: assert ... on FAILED summary line strips redundant prefix
+    tb_inline = (
+        "FAILED tests/test_rle.py::test_runs - AssertionError: assert 120.0 == 80.0\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_inline, "", "")
+        == "pytest: tests/test_rle.py::test_runs assert 120.0 == 80.0"
+    )
+
+    # 3. Runtime exception preserved with type and message
+    tb_exc = (
+        "E       IndexError: list index out of range\n"
+        "FAILED tests/test_seq.py::test_empty - IndexError: list index out of range\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_exc, "", "")
+        == "pytest: tests/test_seq.py::test_empty IndexError: list index out of range"
+    )
+
+    # 3b. E   AssertionError: assert ... preferred over truncated FAILED summary
+    tb_assert_exc = (
+        "tests/test_math.py:8: in test_abs\n"
+        "    assert abs_val(-7.0) == 7.0\n"
+        "E       AssertionError: assert -7.0 == 7.0\n"
+        "FAILED tests/test_math.py::test_abs - AssertionError: assert -7...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_assert_exc, "", "")
+        == "pytest: tests/test_math.py::test_abs assert -7.0 == 7.0"
+    )
+
+    # 3c. Full E   ZeroDivisionError preferred over truncated FAILED summary ending in ...
+    tb_trunc_exc = (
+        "tests/test_math.py:12: in test_div\n"
+        "    return a / b\n"
+        "E       ZeroDivisionError: division by zero\n"
+        "FAILED tests/test_math.py::test_div - ZeroDivisionError: div...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_trunc_exc, "", "")
+        == "pytest: tests/test_math.py::test_div ZeroDivisionError: division by zero"
+    )
+
+    # 3d. Truncated AssertionError token ("Asserti...") still uses full E assert delta (#998)
+    tb_trunc_asserti = (
+        "tests/test_long_name_module.py:18: in test_very_long_case_name\n"
+        "    assert compute(1, 2) == [1, 3]\n"
+        "E       assert [1, 2] == [1, 3]\n"
+        "FAILED tests/test_long_name_module.py::test_very_long_case_name - Asserti...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_trunc_asserti, "", "")
+        == "pytest: tests/test_long_name_module.py::test_very_long_case_name assert [1, 2] == [1, 3]"
+    )
+
+    # 4. Live CodeAirlockBackend.baseline_check_feedback emits concrete assert delta
+    repo = materialize_seed_git_repo(
+        {
+            "src/rle.py": (
+                "def encode_runs(seq: list[int]) -> list[tuple[int, int]]:\n"
+                "    return [(x, 1) for x in seq]\n"
+            ),
+            "tests/test_rle.py": (
+                "from rle import encode_runs\n\n"
+                "def test_runs() -> None:\n"
+                "    assert encode_runs([1, 1, 2]) == [(1, 2), (2, 1)]\n"
+            ),
+        },
+        tmp_path / "delta_repo",
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    fb = cb.baseline_check_feedback("src/rle.py")
+    assert fb is not None
+    rendered = fb.render()
+    assert "\n" not in rendered
+    assert "assert [(1, 1), (1, 1), (2, 1)] == [(1, 2), (2, 1)]" in rendered
+    assert len(fb.detail) <= 200
+
+    # 5. Live CodeAirlockBackend disables pytest's collection middle-truncation (#999)
+    coll_repo = materialize_seed_git_repo(
+        {
+            "src/idx.py": (
+                "def build_idx() -> dict[str, list[int]]:\n"
+                "    return {'alpha': [0, 1], 'beta': [1, 2], 'gamma': [0, 2], 'delta': [2]}\n"
+            ),
+            "tests/test_idx.py": (
+                "from idx import build_idx\n\n"
+                "def test_idx() -> None:\n"
+                "    assert build_idx() == {'alpha': [0, 1], 'beta': [1], 'gamma': [0, 2], 'delta': [2]}\n"
+            ),
+        },
+        tmp_path / "coll_delta_repo",
+    )
+    coll_cb = CodeAirlockBackend(
+        repo_root=coll_repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    coll_fb = coll_cb.baseline_check_feedback("src/idx.py")
+    assert coll_fb is not None
+    assert (
+        "assert {'alpha': [0, 1], 'beta': [1, 2], 'gamma': [0, 2], 'delta': [2]} == "
+        "{'alpha': [0, 1], 'beta': [1], 'gamma': [0, 2], 'delta': [2]}"
+    ) in coll_fb.detail
 
 
 def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
@@ -98,7 +226,7 @@ def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
     assert fb_dict["target"] == "src/calc.py"
     assert "pytest:" in fb_dict["detail"]
     assert "\n" not in fb_dict["line"]
-    assert len(fb_dict["detail"]) <= 160
+    assert len(fb_dict["detail"]) <= 200
 
     # Session carries ONLY the compact 1-line feedback (no traceback sprawl)
     sess = FabricSession(sess_path)

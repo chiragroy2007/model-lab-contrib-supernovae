@@ -492,16 +492,19 @@ def test_code_synth_corpus_zero_overlap_and_mechanical_oracle_verification(
     assert manifest["mechanical_oracle_verified"] is True
     assert manifest["lexicon_violations"] == 0
     assert manifest["canonical_ast_overlap_count"] == 0
-    assert manifest["total_archetypes"] == 26
+    assert manifest["total_archetypes"] >= 64
     assert not (
         set(manifest["train_archetypes"]) & set(manifest["validation_archetypes"])
     )
     assert manifest["uniqueness"]["unique_train_targets"] > 0
     assert manifest["uniqueness"]["unique_validation_targets"] > 0
-    assert manifest["total_families"] >= 48
+    assert manifest["total_families"] >= 300
     assert manifest["records"]["train"] == 216
     assert manifest["records"]["validation"] == 24
-    assert manifest["mode_counts"].get("markov_1step_repair", 0) > 0
+    assert (
+        manifest["mode_counts"].get("round0_baseline_delta", 0)
+        + manifest["mode_counts"].get("markov_repair_with_attempt", 0)
+    ) > 0
     assert manifest["mode_counts"].get("novel_synthesis", 0) > 0
 
 
@@ -621,4 +624,365 @@ def test_in_repo_payload_store_refused_and_helper_files_excluded(
     )
     assert canonical_python_ast_digest(f_neg_swapped) == canonical_python_ast_digest(
         f_zero_orig
+    )
+
+
+def test_code_synthesizer_baseline_feedback_and_2round_markov_repair(
+    tmp_path: Path,
+) -> None:
+    """Round 0 receives baseline assertion delta; Rounds 1-2 stay strictly Markov and GC rejected patches."""
+    repo = _make_transitive_repo(tmp_path)
+    store_dir = tmp_path / "payload_store_2r"
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+        payload_store_dir=store_dir,
+    )
+    prompts_seen: list[str] = []
+
+    def two_round_lobe4(prompt: str, k: int, round_idx: int) -> list[str]:
+        prompts_seen.append(prompt)
+        if round_idx == 0:
+            # Round 0 MUST include baseline assertion delta from current buggy repo!
+            assert "feedback CHECK_FAILED(" in prompt
+            assert "120.0 == 80.0" in prompt
+            assert "failed_attempt:" not in prompt
+            return [
+                format_code_synth_target(
+                    "def net_amount(base: float, pct: float) -> float:\n"
+                    "    return round(base * (1.0 + bound_pct(pct) / 50.0), 2)"
+                )
+            ]
+        if round_idx == 1:
+            # Round 1 receives ONLY the latest attempt + its delta (strictly Markov!)
+            assert "failed_attempt:" in prompt
+            assert "140.0 == 80.0" in prompt
+            assert "120.0 == 80.0" not in prompt
+            return [
+                format_code_synth_target(
+                    "def net_amount(base: float, pct: float) -> float:\n"
+                    "    return round(base * (1.0 + bound_pct(pct) / 25.0), 2)"
+                )
+            ]
+        # Round 2 sees Round 1's attempt & delta (not Round 0's -> zero transcript growth!)
+        assert "failed_attempt:" in prompt
+        assert "180.0 == 80.0" in prompt
+        assert "140.0 == 80.0" not in prompt
+        return [
+            format_code_synth_target(
+                "def net_amount(base: float, pct: float) -> float:\n"
+                '    """Compute net amount after bounded percentage reduction."""\n'
+                "    if base < 0.0:\n"
+                '        raise ValueError("base must be non-negative")\n'
+                "    p = bound_pct(pct)\n"
+                "    return round(base * (1.0 - p / 100.0), 2)"
+            )
+        ]
+
+    res = run_code_patch_synthesis(
+        backend=cb,
+        path="src/mod/calc.py",
+        symbol="net_amount",
+        user_prompt="Fix net_amount so percentage reduces base.",
+        candidate_generator=two_round_lobe4,
+        rerank_k=1,
+        max_repair_rounds=2,
+        include_baseline_feedback=True,
+    )
+    assert res.status == "PLAN_READY"
+    assert res.round_index == 2
+    assert res.rounds_used == 3
+    assert len(prompts_seen) == 3
+    # Rejected Round 0 and Round 1 handles are discarded; only the winning handle remains
+    assert len(list(store_dir.glob("*.patch"))) == 1
+
+    # Opting out of baseline feedback omits feedback CHECK_FAILED from Round 0
+    seen_no_fb: list[str] = []
+
+    def one_shot_ok(prompt: str, k: int, round_idx: int) -> list[str]:
+        seen_no_fb.append(prompt)
+        return [
+            format_code_synth_target(
+                "def net_amount(base: float, pct: float) -> float:\n"
+                "    if base < 0.0:\n"
+                '        raise ValueError("base must be non-negative")\n'
+                "    return round(base * (1.0 - bound_pct(pct) / 100.0), 2)"
+            )
+        ]
+
+    res_no_fb = run_code_patch_synthesis(
+        backend=cb,
+        path="src/mod/calc.py",
+        symbol="net_amount",
+        user_prompt="Fix net_amount.",
+        candidate_generator=one_shot_ok,
+        rerank_k=1,
+        max_repair_rounds=0,
+        include_baseline_feedback=False,
+    )
+    assert res_no_fb.status == "PLAN_READY"
+    assert res_no_fb.round_index == 0
+    assert "feedback CHECK_FAILED(" not in seen_no_fb[0]
+
+
+def test_rung29_algo_factory_breadth_and_zero_ast_overlap(tmp_path: Path) -> None:
+    import random
+
+    from klab.corpus.code_synth_corpus import (
+        HELD_OUT_CODE_ORACLE_SUITE,
+        TRAIN_FAMILY_COUNT,
+        compile_code_synth_corpus,
+        generate_ast_mutants,
+        verify_body_with_assertion_delta,
+    )
+
+    assert len(HELD_OUT_CODE_ORACLE_SUITE) == 10
+    assert TRAIN_FAMILY_COUNT >= 300
+
+    # AST mutation factory produces distinct failing mutants with concrete assertion deltas
+    gold = (
+        "def clamped_sum(vals: list[int], cap: int) -> int:\n"
+        "    total = 0\n"
+        "    for v in vals:\n"
+        "        total += v\n"
+        "    return cap if total > cap else total"
+    )
+    muts = generate_ast_mutants(gold, rng=random.Random(7), max_mutants=6)
+    assert len(muts) >= 4
+    tests = (
+        "def test_clamped_sum() -> None:\n"
+        "    assert clamped_sum([2, 3, 4], 7) == 7\n"
+        "    assert clamped_sum([1, 2], 7) == 3\n"
+    )
+    failing_deltas = []
+    for m in muts:
+        ok, _raw, fb = verify_body_with_assertion_delta("", m, tests)
+        if not ok and fb:
+            failing_deltas.append(fb)
+    assert failing_deltas and any("assert " in d for d in failing_deltas)
+
+    # Full corpus compile check: >= 64 archetypes, >= 10 unseen val archetypes,
+    # >= 300 unique train gold targets, >= 2,500 unique prompts, 0% canonical-AST overlap!
+    manifest = compile_code_synth_corpus(
+        tmp_path / "r29_corpus", examples=10000, seed=2901
+    )
+    assert manifest["total_archetypes"] >= 64
+    assert len(manifest["validation_archetypes"]) >= 10
+    assert manifest["canonical_ast_overlap_count"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["uniqueness"]["unique_train_targets"] >= 300
+    assert manifest["uniqueness"]["unique_train_prompts"] >= 2500
+    assert manifest["verified_ast_mutants_total"] >= 1000
+
+    # Zero domain-vertical strings in code_synth_algos.py
+    algo_src = (
+        (
+            Path(__file__).resolve().parent.parent
+            / "src"
+            / "klab"
+            / "corpus"
+            / "code_synth_algos.py"
+        )
+        .read_text(encoding="utf-8")
+        .lower()
+    )
+    for word in (
+        "chembl",
+        "pubmed",
+        "biotech",
+        "lab-repo",
+        "ops-deploy",
+        "pricing.py",
+        "discount_pct",
+        "kybern-workshop",
+        "darkmatter-zero",
+    ):
+        assert word not in algo_src, (
+            f"forbidden domain string {word!r} in code_synth_algos.py"
+        )
+
+    # Confirm all 10 frozen HELD_OUT_CODE_ORACLE_SUITE gold fixes pass syntax+ruff+pytest
+    # under CodeAirlockBackend's isolated core Ruff rules (E4,E7,E9,F) while buggy baselines fail.
+    for sp in HELD_OUT_CODE_ORACLE_SUITE:
+        pkg = Path(sp.module_path).parent.as_posix()
+        repo = materialize_seed_git_repo(
+            {
+                f"{pkg}/__init__.py": "",
+                sp.module_path: (
+                    f"{sp.helper_source.rstrip()}\n\n{sp.fixed_body.rstrip()}\n"
+                    if sp.helper_source.strip()
+                    else sp.fixed_body.rstrip() + "\n"
+                ),
+                sp.test_path: sp.visible_test_source.rstrip() + "\n",
+            },
+            tmp_path / f"gold_{sp.task_id}",
+        )
+        cb = CodeAirlockBackend(
+            repo_root=repo,
+            checks=("syntax", "ruff", "pytest"),
+            allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+        )
+        chk = str(cb.call("RUN_CHECKS", (sp.module_path,)))
+        assert chk.startswith("PASS:"), (
+            f"gold fix failed airlock checks on {sp.task_id}: {chk}"
+        )
+
+
+def test_rung29_pr995_mutant_leakage_repair_labels_and_ruff_config(
+    tmp_path: Path,
+) -> None:
+    """Regressions for #995: zero emitted AST leakage across seeds, valid synthetic repair labels,
+    metadata-only pyproject.toml Ruff isolation, and default max_repair_rounds=1."""
+    import ast as py_ast
+    import inspect
+    import json
+
+    from klab.corpus.code_synth_corpus import (
+        CODE_AIRLOCK_RESERVED_AST_DIGESTS,
+        HELD_OUT_CODE_ORACLE_SUITE,
+        canonical_python_ast_digest,
+        compile_code_synth_corpus,
+    )
+    from klab.ir.code_synthesizer import extract_fenced_patch_body
+
+    # P2: default max_repair_rounds is 1 (callers can still pass 2 or 3 explicitly)
+    sig = inspect.signature(run_code_patch_synthesis)
+    assert sig.parameters["max_repair_rounds"].default == 1
+
+    held_out_digests = {
+        canonical_python_ast_digest(h.fixed_body) for h in HELD_OUT_CODE_ORACLE_SUITE
+    }
+    forbidden_digests = held_out_digests | CODE_AIRLOCK_RESERVED_AST_DIGESTS
+
+    # B1 + NB1 + NB2: Check both seed=42 and seed=2902 (the exact seeds flagged on #995)
+    for seed in (42, 2902):
+        out_dir = tmp_path / f"corpus_s{seed}"
+        manifest = compile_code_synth_corpus(out_dir, examples=600, seed=seed)
+        assert manifest["canonical_ast_overlap_count"] == 0
+        assert manifest["verified_baselines_total"] == manifest["total_families"]
+        assert manifest["verified_ast_mutants_total"] >= 1000
+        assert manifest["verified_ast_mutants_total"] < 1800
+
+        split_digests: dict[str, set[str]] = {"train": set(), "validation": set()}
+        for split in ("train", "validation"):
+            rows = [
+                json.loads(line)
+                for line in (out_dir / f"code_synth.{split}.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            for row in rows:
+                gold = extract_fenced_patch_body(row["target"])
+                assert gold is not None
+                split_digests[split].add(canonical_python_ast_digest(gold))
+
+                prompt = row["prompt"]
+                # Extract source: block (ends at tests:, failed_attempt:, feedback, or <|ingress|>)
+                if "\nsource:\n" in prompt:
+                    after_src = prompt.split("\nsource:\n", 1)[1]
+                    for marker in (
+                        "\ntests:\n",
+                        "\nfailed_attempt:\n",
+                        "\nfeedback ",
+                        "\n<|ingress|>",
+                    ):
+                        after_src = after_src.split(marker, 1)[0]
+                    src_body = after_src.strip()
+                    if src_body and src_body != "# new symbol":
+                        src_tree = py_ast.parse(src_body)
+                        for node in src_tree.body:
+                            if isinstance(
+                                node,
+                                (
+                                    py_ast.FunctionDef,
+                                    py_ast.AsyncFunctionDef,
+                                    py_ast.ClassDef,
+                                ),
+                            ):
+                                split_digests[split].add(
+                                    canonical_python_ast_digest(py_ast.unparse(node))
+                                )
+
+                # Extract failed_attempt: block and verify synthetic lint/syntax labels
+                if "\nfailed_attempt:\n" in prompt:
+                    after_fa = prompt.split("\nfailed_attempt:\n", 1)[1]
+                    fa_body, rest = after_fa.split("\nfeedback ", 1)
+                    fa_body = fa_body.strip()
+                    fb_line = rest.splitlines()[0]
+                    if "ruff: F841" in fb_line:
+                        tree = py_ast.parse(fa_body)
+                        # unused_tmp = 0 MUST be inside a function/method body, never class level
+                        func_nodes = [
+                            n
+                            for n in py_ast.walk(tree)
+                            if isinstance(
+                                n, (py_ast.FunctionDef, py_ast.AsyncFunctionDef)
+                            )
+                        ]
+                        assert any(
+                            "unused_tmp = 0" in py_ast.unparse(fn) for fn in func_nodes
+                        ), (
+                            f"F841 unused_tmp not inside function on seed={seed}: {fa_body}"
+                        )
+                        for cls in [
+                            n for n in tree.body if isinstance(n, py_ast.ClassDef)
+                        ]:
+                            for stmt in cls.body:
+                                assert not (
+                                    isinstance(stmt, py_ast.Assign)
+                                    and any(
+                                        isinstance(t, py_ast.Name)
+                                        and t.id == "unused_tmp"
+                                        for t in stmt.targets
+                                    )
+                                ), (
+                                    f"F841 unused_tmp placed at class level on seed={seed}"
+                                )
+                        split_digests[split].add(canonical_python_ast_digest(fa_body))
+                    elif "syntax:" in fb_line:
+                        with pytest.raises(SyntaxError):
+                            py_ast.parse(fa_body)
+                    else:
+                        try:
+                            split_digests[split].add(
+                                canonical_python_ast_digest(fa_body)
+                            )
+                        except SyntaxError:
+                            pass
+
+        assert not (split_digests["train"] & split_digests["validation"]), (
+            f"train/val canonical-AST leakage on seed={seed}"
+        )
+        assert not (
+            (split_digests["train"] | split_digests["validation"]) & forbidden_digests
+        ), f"held-out/reserved canonical-AST leakage on seed={seed}"
+
+    # NB4: Metadata-only pyproject.toml (no [tool.ruff]) still enforces isolated core Ruff (E4,E7,E9,F)
+    meta_repo = materialize_seed_git_repo(
+        {
+            "pyproject.toml": ('[project]\nname = "demo-meta"\nversion = "0.1.0"\n'),
+            "src/clamp.py": (
+                "def cap_val(a: int, b: int) -> int:\n"
+                "    if a > b:\n"
+                "        a = b\n"
+                "    return a\n"
+            ),
+            "tests/test_clamp.py": (
+                "from clamp import cap_val\n\n"
+                "def test_cap_val() -> None:\n"
+                "    assert cap_val(9, 4) == 4\n"
+            ),
+        },
+        tmp_path / "meta_pyproject_repo",
+    )
+    cb_meta = CodeAirlockBackend(
+        repo_root=meta_repo,
+        checks=("syntax", "ruff", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    chk_meta = str(cb_meta.call("RUN_CHECKS", ("src/clamp.py",)))
+    assert chk_meta.startswith("PASS:"), (
+        f"metadata-only pyproject.toml unexpectedly broke Ruff check: {chk_meta}"
     )

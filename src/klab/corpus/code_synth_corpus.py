@@ -1,38 +1,41 @@
-"""Procedural Multi-Line Python Code Synthesis & 1-Step Repair Corpus (Lobe 4).
+"""Procedural Multi-Line Python Code Synthesis & Bounded Markov Repair Corpus (Lobe 4).
 
 Compiles verified, strictly zero-identity ``zero_transducer_v1`` training and
-validation splits for Lobe 4 (``cs27``) across 117 procedural variants grouped
-into 26 archetypes spanning 5 functional categories (split strictly by archetype
-with zero canonical-AST overlap across train, validation, and held-out suites):
+validation splits for Lobe 4 across 377 procedural gold variants grouped into
+78 archetypes spanning 12 functional categories (split strictly by archetype
+with zero canonical-AST overlap across emitted train, validation, held-out,
+and reserved pack bodies):
 
-1. Inverted arithmetic, sign, and formula bugs (with docstrings & double-quoted
-   ``ValueError("...")`` messages).
-2. Reversed inequalities, clamping bounds, and off-by-one boundary checks.
-3. Unit and scale-factor conversions (ms/s, pct/ratio, kW/W, KB/MB, bps, Hz).
-4. Sequence, aggregation, and state transformations (weighted mean, order-preserving
-   deduplication, sliding windows, prefix sums, filtering, sorting).
-5. Multi-branch validation, default arguments, and coupled-parameter guards.
+1. Core arithmetic, boundary, unit-scale, sequence/aggregation, and multi-branch
+   validation families (26 archetypes, 117 variants).
+2. Deep algorithmic families from ``code_synth_algos`` (52 archetypes, 260 variants):
+   stateful loops, stack/queue parsers, interval schedules, mapping/graph algorithms,
+   multi-term numeric formulas, cache/rate-limiter state machines, and class/helper
+   patches.
 
-Modes per family:
-- **Novel synthesis (~53%):** Buggy source + visible tests + natural-language
-  intent (target fix NEVER pasted verbatim in ``<|ingress|>``).
-- **1-step ``CHECK_FAILED`` Markov repair (~35%):** Buggy source + visible tests
-  + authentic 1-line ``NormalizedStepFeedback`` (``pytest AssertionError``,
-  ``ruff F841``, or ``syntax: SyntaxError``) -> fixed ``<|patch|>`` body.
-- **Explicit multi-line spec (~12%):** Exact target function body supplied in
-  ``<|ingress|>`` (including double quotes and docstrings) -> verbatim fenced
-  ``<|patch|>...<|/patch|>`` emission.
+Row modes per split:
+- **Round-0 baseline delta (~45%):** Buggy source + visible tests + 1-line
+  ``NormalizedStepFeedback`` assertion delta + truthful prompt -> fixed ``<|patch|>``.
+- **Bounded Markov repair with failed attempt (~33%):** Buggy source + visible
+  tests + prior ``failed_attempt:`` (verified failing AST mutant, verified
+  function-body ``ruff F841``, or verified ``SyntaxError``) + matching 1-line
+  feedback -> fixed ``<|patch|>``.
+- **Novel synthesis (~14%):** Buggy source + visible tests + truthful prompt
+  (no feedback line, target fix never pasted) -> fixed ``<|patch|>``.
+- **Explicit multi-line spec (~8%):** Exact target body supplied in ``<|ingress|>``
+  -> verbatim fenced ``<|patch|>...<|/patch|>`` emission.
 
 Every generated gold body is mechanically checked via ``ast.parse`` and executed
 in an isolated namespace against BOTH visible AND hidden oracle assertions,
-while every buggy baseline is verified to fail at least one visible assertion.
-Enforces strict 0% identifier overlap with ``code-airlock.pack.yaml`` and the
-disjoint 10-task ``HELD_OUT_CODE_ORACLE_SUITE``.
+while every buggy baseline and retained AST mutant is verified to fail at least
+one visible assertion. Enforces strict 0% identifier and canonical-AST overlap
+with ``code-airlock.pack.yaml`` and the frozen 10-task ``HELD_OUT_CODE_ORACLE_SUITE``.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import itertools
 import json
@@ -44,6 +47,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from klab.corpus.code_synth_algos import (
+    ALGORITHMIC_ARCHETYPE_BUILDERS,
+    generate_ast_mutants,
+    verify_body_with_assertion_delta,
+)
 from klab.ir.code_airlock import extract_fenced_patch_body
 from klab.ir.code_synthesizer import (
     format_code_synth_prompt,
@@ -115,6 +123,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "list": list,
     "max": max,
     "min": min,
+    "object": object,
     "range": range,
     "round": round,
     "set": set,
@@ -123,7 +132,9 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "sum": sum,
     "tuple": tuple,
     "zip": zip,
+    "__build_class__": __build_class__,
     "AssertionError": AssertionError,
+    "IndexError": IndexError,
     "KeyError": KeyError,
     "TypeError": TypeError,
     "ValueError": ValueError,
@@ -147,7 +158,7 @@ def _verify_python_body_against_tests(
         ast.parse(test_source)
     except SyntaxError as exc:
         return False, f"SyntaxError: {exc}"
-    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
+    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "__name__": "__klab_synth__"}
     try:
         exec(compile(full_module, "<module>", "exec"), ns)  # noqa: S102
         exec(compile(test_source, "<test>", "exec"), ns)  # noqa: S102
@@ -166,7 +177,8 @@ def _verify_python_body_against_tests(
 
 
 # ---------------------------------------------------------------------------
-# 26 Disjoint Procedural Archetype Builders (117 Variants, Training + Validation)
+# 26 Core Procedural Archetype Builders (117 Core Variants; 78 Archetypes /
+# 377 Variants Total with ALGORITHMIC_ARCHETYPE_BUILDERS)
 # ---------------------------------------------------------------------------
 
 _FamilyBuilder = Callable[[random.Random, int], CodeSynthTaskSpec]
@@ -1601,15 +1613,16 @@ _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
     ("sliding_sum", _fam_sliding_window_sum, 4),
     ("normalize_dist", _fam_normalize_dist, 4),
     ("optional_fallback", _fam_optional_fallback, 4),
+    *ALGORITHMIC_ARCHETYPE_BUILDERS,
 )
 
-# Total distinct procedural families = 117 variants across 26 archetypes (>= 48 required!).
+# Total distinct procedural families = 377 variants across 78 archetypes (>= 64 required!).
 TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
 
 
 # ---------------------------------------------------------------------------
 # Strictly Disjoint Held-Out Hidden-Oracle Benchmark Suite (10 Novel Bugs)
-# 0% module/symbol overlap with all 117 training variants & code-airlock.pack.yaml
+# 0% module/symbol/AST overlap with all 377 training/val variants & code-airlock.pack.yaml
 # ---------------------------------------------------------------------------
 
 HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
@@ -2231,14 +2244,79 @@ class _CanonicalAstNormalizer(ast.NodeTransformer):
         return node
 
 
+class _CanonicalAstStructuralPrep(ast.NodeTransformer):
+    """Single-pass structural canonicalizer (docstrings, annotations, literals) that
+    records renamable ``arg``/``Name`` nodes and ``BoolOp`` nodes for zero-reparse
+    permutation fingerprinting."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.renamables: list[tuple[ast.arg | ast.Name, str]] = []
+        self.boolops: list[ast.BoolOp] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = _CanonicalAstNormalizer._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = _CanonicalAstNormalizer._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.annotation = None
+        self.renamables.append((node, node.arg))
+        return self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.AnnAssign)
+        if visited.value is not None:
+            return ast.Assign(targets=[visited.target], value=visited.value)
+        return visited
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        self.renamables.append((node, node.id))
+        return node
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.UnaryOp)
+        if (
+            isinstance(visited.op, (ast.USub, ast.UAdd))
+            and isinstance(visited.operand, ast.Constant)
+            and visited.operand.value == "<NUM>"
+        ):
+            return ast.Constant(value="<NUM>")
+        return visited
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.BoolOp)
+        self.boolops.append(visited)
+        return visited
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if isinstance(node.value, bool) or node.value is None:
+            return node
+        if isinstance(node.value, (int, float)):
+            return ast.Constant(value="<NUM>")
+        if isinstance(node.value, str):
+            return ast.Constant(value="<STR>")
+        return node
+
+
 def canonical_ast_signature(source: str) -> str:
     """Return an alpha-renamed canonical AST dump invariant to renaming and constants."""
     tree = ast.parse(source)
     norm = _CanonicalAstNormalizer().visit(tree)
-    ast.fix_missing_locations(norm)
     return ast.dump(norm, include_attributes=False)
 
 
+@functools.lru_cache(maxsize=8192)
 def canonical_python_ast_digest(source: str) -> str:
     """Return a 16-hex SHA-256 canonical AST fingerprint invariant to parameter permutations."""
     tree = ast.parse(source)
@@ -2246,24 +2324,136 @@ def canonical_python_ast_digest(source: str) -> str:
         n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     arg_names = [a.arg for a in fn_nodes[0].args.args] if len(fn_nodes) == 1 else []
-    perms = (
-        list(itertools.permutations(arg_names))
-        if 1 < len(arg_names) <= 4
-        else [tuple(arg_names)]
+    n_args = len(arg_names)
+    can_permute = 1 < n_args <= 4
+
+    prep = _CanonicalAstStructuralPrep()
+    tree = prep.visit(tree)
+
+    if not can_permute:
+        var_map: dict[str, str] = {n: f"v{idx}" for idx, n in enumerate(arg_names)}
+        for node, orig in prep.renamables:
+            if orig in _CANON_KEEP_NAMES:
+                renamed = orig
+            else:
+                renamed = var_map.get(orig)
+                if renamed is None:
+                    renamed = f"v{len(var_map)}"
+                    var_map[orig] = renamed
+            if isinstance(node, ast.arg):
+                node.arg = renamed
+            else:
+                node.id = renamed
+        for bop in prep.boolops:
+            bop.values = sorted(
+                bop.values, key=lambda v: ast.dump(v, include_attributes=False)
+            )
+        return hashlib.sha256(
+            ast.dump(tree, include_attributes=False).encode("utf-8")
+        ).hexdigest()[:16]
+
+    # Single-parse permutation search: pre-assign all non-parameter locals once
+    # (their encounter order and v{n_args}.. numbering are invariant across arg
+    # permutations because initial_map always seeds all n_args parameter keys).
+    arg_index = {n: idx for idx, n in enumerate(arg_names)}
+    local_map: dict[str, str] = {}
+    next_local = n_args
+    param_nodes: list[tuple[ast.arg | ast.Name, int]] = []
+    single_fn = len(tree.body) == 1 and isinstance(
+        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
     )
-    best: str | None = None
-    for perm in perms:
-        t = ast.parse(source)
-        if len(t.body) == 1 and isinstance(
-            t.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+    fn_args_set = {id(a) for a in tree.body[0].args.args} if single_fn else set()
+
+    for node, orig in prep.renamables:
+        if orig in _CANON_KEEP_NAMES:
+            renamed = orig
+        elif orig in arg_index:
+            param_nodes.append((node, arg_index[orig]))
+            continue
+        else:
+            renamed = local_map.get(orig)
+            if renamed is None:
+                renamed = f"v{next_local}"
+                next_local += 1
+                local_map[orig] = renamed
+        if isinstance(node, ast.arg):
+            node.arg = renamed
+        else:
+            node.id = renamed
+
+    # Fast template path when there are no BoolOps, a single top-level FunctionDef,
+    # and no parameter name collides with _CANON_KEEP_NAMES: dump the AST ONCE with
+    # ASCII sentinel markers and substitute per permutation in microseconds.
+    if (
+        not prep.boolops
+        and single_fn
+        and not (set(arg_names) & _CANON_KEEP_NAMES)
+        and "__KLAB_PARAM_" not in source
+    ):
+        assert isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        for idx, arg_node in enumerate(tree.body[0].args.args):
+            arg_node.arg = f"v{idx}"
+        for node, p_idx in param_nodes:
+            if id(node) in fn_args_set:
+                continue
+            sentinel = f"__KLAB_PARAM_{p_idx}__"
+            if isinstance(node, ast.arg):
+                node.arg = sentinel
+            else:
+                node.id = sentinel
+        dumped = ast.dump(tree, include_attributes=False)
+        pieces = dumped.split("__KLAB_PARAM_")
+        # pieces[0] is the prefix before the first marker; each subsequent piece starts
+        # with "<idx>__" followed by the next literal chunk.
+        chunk_lits = [pieces[0]]
+        slot_indices: list[int] = []
+        for tail in pieces[1:]:
+            idx_str, lit = tail.split("__", 1)
+            slot_indices.append(int(idx_str))
+            chunk_lits.append(lit)
+        best: str | None = None
+        for perm in itertools.permutations(range(n_args)):
+            inv = [""] * n_args
+            for pos, orig_idx in enumerate(perm):
+                inv[orig_idx] = f"v{pos}"
+            out_parts = [chunk_lits[0]]
+            for s_idx, lit in zip(slot_indices, chunk_lits[1:], strict=True):
+                out_parts.append(inv[s_idx])
+                out_parts.append(lit)
+            d = hashlib.sha256("".join(out_parts).encode("utf-8")).hexdigest()[:16]
+            if best is None or d < best:
+                best = d
+        assert best is not None
+        return best
+
+    # General single-parse in-place path (functions with BoolOps or multi-stmt body)
+    orig_arg_objs = (
+        list(tree.body[0].args.args)
+        if single_fn
+        and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        else []
+    )
+    best = None
+    for perm in itertools.permutations(range(n_args)):
+        if single_fn and isinstance(
+            tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
         ):
-            arg_by_name = {a.arg: a for a in t.body[0].args.args}
-            t.body[0].args.args = [arg_by_name[n] for n in perm]
-        init_map = {n: f"v{idx}" for idx, n in enumerate(perm)}
-        norm = _CanonicalAstNormalizer(init_map).visit(t)
-        ast.fix_missing_locations(norm)
+            tree.body[0].args.args = [orig_arg_objs[i] for i in perm]
+        inv = [""] * n_args
+        for pos, orig_idx in enumerate(perm):
+            inv[orig_idx] = f"v{pos}"
+        for node, p_idx in param_nodes:
+            renamed = inv[p_idx]
+            if isinstance(node, ast.arg):
+                node.arg = renamed
+            else:
+                node.id = renamed
+        for bop in prep.boolops:
+            bop.values = sorted(
+                bop.values, key=lambda v: ast.dump(v, include_attributes=False)
+            )
         d = hashlib.sha256(
-            ast.dump(norm, include_attributes=False).encode("utf-8")
+            ast.dump(tree, include_attributes=False).encode("utf-8")
         ).hexdigest()[:16]
         if best is None or d < best:
             best = d
@@ -2400,7 +2590,10 @@ def compile_code_synth_corpus(
     split_rng = random.Random(seed ^ 0x517CC1B7)
     shuffled_archetypes = list(grouped_archetypes)
     split_rng.shuffle(shuffled_archetypes)
-    val_arch_count = max(3, round(len(shuffled_archetypes) * validation_fraction))
+    min_val_archs = 10 if len(shuffled_archetypes) >= 40 else 3
+    val_arch_count = max(
+        min_val_archs, round(len(shuffled_archetypes) * validation_fraction)
+    )
     val_arch_groups = shuffled_archetypes[:val_arch_count]
     train_arch_groups = shuffled_archetypes[val_arch_count:]
     train_archetype_names = sorted(name for name, _ in train_arch_groups)
@@ -2410,11 +2603,189 @@ def compile_code_synth_corpus(
 
     train_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in train_specs}
     val_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in val_specs}
-    train_val_ast_overlap = train_ast_sigs & val_ast_sigs
+    train_base_sigs = train_ast_sigs | {
+        canonical_python_ast_digest(sp.buggy_body) for sp in train_specs
+    }
+    val_base_sigs = val_ast_sigs | {
+        canonical_python_ast_digest(sp.buggy_body) for sp in val_specs
+    }
+    global_forbidden_sigs = (
+        set(held_out_ast_digests) | CODE_AIRLOCK_RESERVED_AST_DIGESTS
+    )
+    train_val_ast_overlap = train_base_sigs & val_base_sigs
     if train_val_ast_overlap:
         raise ValueError(
             f"canonical-AST overlap between train and validation archetypes "
             f"({len(train_val_ast_overlap)} shared signatures)"
+        )
+    if (train_base_sigs | val_base_sigs) & global_forbidden_sigs:
+        raise ValueError(
+            "canonical-AST overlap between baseline/gold bodies and held-out/reserved suites"
+        )
+
+    # 4. Mechanical AST-Mutation Bug Factory:
+    #    Generate deterministic single- & double-point AST mutants per gold variant,
+    #    mechanically execute each against visible tests, drop ANY mutant whose
+    #    canonical-AST digest overlaps the opposite split, held-out suite, or reserved
+    #    pack functions, and retain verified failing mutants with their exact runtime
+    #    1-line NormalizedStepFeedback assertion delta.
+    mut_rng = random.Random(seed ^ 0x4D555441)
+    verified_baseline: dict[str, tuple[str, str]] = {}
+    verified_ast_mutants: dict[str, list[tuple[str, str]]] = {}
+    total_verified_ast_mutants = 0
+    train_mutant_sigs: set[str] = set()
+    val_mutant_sigs: set[str] = set()
+    train_ids = {sp.task_id for sp in train_specs}
+
+    for sp in (*train_specs, *val_specs):
+        is_train = sp.task_id in train_ids
+        base_norm = sp.buggy_body.strip()
+        ok_b, _raw_b, fb_b = verify_body_with_assertion_delta(
+            sp.helper_source,
+            base_norm,
+            sp.visible_test_source,
+            module_path=sp.module_path,
+            test_path=sp.test_path,
+        )
+        if not ok_b and fb_b:
+            verified_baseline[sp.task_id] = (base_norm, fb_b)
+        else:
+            fb_fallback = (
+                sp.repair_feedbacks[0]
+                if sp.repair_feedbacks
+                else f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, pytest: {sp.test_path} AssertionError)"
+            )
+            verified_baseline[sp.task_id] = (base_norm, fb_fallback)
+
+        forbidden_for_split = (
+            global_forbidden_sigs | val_base_sigs | val_mutant_sigs
+            if is_train
+            else global_forbidden_sigs | train_base_sigs | train_mutant_sigs
+        )
+        mut_pool: list[tuple[str, str]] = []
+        seen_bodies: set[str] = {base_norm}
+        for cand_body in generate_ast_mutants(
+            sp.fixed_body, rng=mut_rng, max_mutants=6
+        ):
+            norm_b = cand_body.strip()
+            if not norm_b or norm_b in seen_bodies:
+                continue
+            seen_bodies.add(norm_b)
+            cand_dig = canonical_python_ast_digest(norm_b)
+            if cand_dig in forbidden_for_split:
+                continue
+            ok, raw_err, fb_line = verify_body_with_assertion_delta(
+                sp.helper_source,
+                norm_b,
+                sp.visible_test_source,
+                module_path=sp.module_path,
+                test_path=sp.test_path,
+            )
+            if not ok and fb_line and "loop iteration limit exceeded" not in raw_err:
+                mut_pool.append((norm_b, fb_line))
+                if is_train:
+                    train_mutant_sigs.add(cand_dig)
+                else:
+                    val_mutant_sigs.add(cand_dig)
+        verified_ast_mutants[sp.task_id] = mut_pool
+        total_verified_ast_mutants += len(mut_pool)
+
+    def _neutral_intent(sp: CodeSynthTaskSpec, rng: random.Random) -> str:
+        return rng.choice(
+            (
+                f"Fix {sp.symbol} in {sp.module_path} so it satisfies its docstring and passes all tests.",
+                f"Repair the failing logic in {sp.symbol} ({sp.module_path}) based on the tests and feedback.",
+                f"Update {sp.symbol} in {sp.module_path} so all visible tests pass while keeping input validation.",
+                f"Debug {sp.symbol} in {sp.module_path} to match the expected behavior in its docstring and tests.",
+            )
+        )
+
+    def _make_lint_or_syntax_attempt(
+        sp: CodeSynthTaskSpec,
+        rng: random.Random,
+        forbidden_sigs: set[str],
+    ) -> tuple[str, str]:
+        """Build a verified ruff (F841) or SyntaxError failed attempt + exact 1-line feedback."""
+        lines = sp.fixed_body.rstrip().splitlines()
+        if rng.random() < 0.55:
+            # Locate an actual FunctionDef/AsyncFunctionDef body via AST so class-only
+            # patches receive a real local variable inside a method (triggering F841),
+            # never a class attribute.
+            try:
+                tree = ast.parse(sp.fixed_body)
+                func_nodes = [
+                    n
+                    for n in ast.walk(tree)
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
+                ]
+            except SyntaxError:
+                func_nodes = []
+            if func_nodes:
+                fn_node = func_nodes[0]
+                first_stmt = fn_node.body[0]
+                is_doc = (
+                    isinstance(first_stmt, ast.Expr)
+                    and isinstance(first_stmt.value, ast.Constant)
+                    and isinstance(first_stmt.value.value, str)
+                )
+                target_stmt = (
+                    fn_node.body[1]
+                    if (is_doc and len(fn_node.body) > 1)
+                    else first_stmt
+                )
+                insert_line = max(1, int(target_stmt.lineno) - 1)
+                indent = " " * max(4, int(target_stmt.col_offset))
+                body_with_unused = "\n".join(
+                    [
+                        *lines[:insert_line],
+                        f"{indent}unused_tmp = 0",
+                        *lines[insert_line:],
+                    ]
+                )
+                try:
+                    ast.parse(body_with_unused)
+                    if (
+                        canonical_python_ast_digest(body_with_unused)
+                        not in forbidden_sigs
+                    ):
+                        fb = (
+                            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
+                            "ruff: F841 Local variable `unused_tmp` is assigned to but never used)"
+                        )
+                        return body_with_unused, fb
+                except SyntaxError:
+                    pass
+
+        # Guaranteed SyntaxError verified via ast.parse (never editing inside a string literal).
+        candidate_syntax: str | None = None
+        for idx in range(len(lines) - 1, 0, -1):
+            ln = lines[idx]
+            if ")" in ln:
+                pos = ln.rfind(")")
+                trial = "\n".join(
+                    [*lines[:idx], ln[:pos] + ln[pos + 1 :], *lines[idx + 1 :]]
+                )
+                try:
+                    ast.parse(trial)
+                except SyntaxError:
+                    candidate_syntax = trial
+                    break
+        if candidate_syntax is None:
+            # Append an unclosed parenthesis on a guaranteed code line
+            bad_lines = list(lines)
+            bad_lines[-1] = bad_lines[-1] + " ("
+            candidate_syntax = "\n".join(bad_lines)
+        try:
+            ast.parse(candidate_syntax)
+        except SyntaxError as exc:
+            err_msg = exc.msg or "'(' was never closed"
+            fb = (
+                f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
+                f"syntax: {sp.module_path}: {err_msg})"
+            )
+            return candidate_syntax, fb
+        raise ValueError(
+            f"failed to synthesize invalid syntax attempt for {sp.task_id}"
         )
 
     n_val = max(16, round(examples * validation_fraction))
@@ -2424,37 +2795,93 @@ def compile_code_synth_corpus(
     category_counts: Counter[str] = Counter()
 
     def _build_rows(
-        specs: Sequence[CodeSynthTaskSpec], count: int, rng: random.Random
-    ) -> list[dict[str, Any]]:
+        specs: Sequence[CodeSynthTaskSpec],
+        count: int,
+        rng: random.Random,
+        forbidden_sigs: set[str],
+    ) -> tuple[list[dict[str, Any]], set[str]]:
         rows: list[dict[str, Any]] = []
+        emitted_sigs: set[str] = set()
+        checked_src: set[str] = set()
         for i in range(count):
             sp = specs[i % len(specs)]
+            orig_buggy, orig_delta = verified_baseline[sp.task_id]
+            ast_pool = verified_ast_mutants[sp.task_id]
+
+            # 50% natural spec buggy_body (paired with truthful bug-specific sp.intent_prompts);
+            # 50% verified AST mutant (paired STRICTLY with neutral truthful intent — NEVER
+            # contradicting the mutant's actual bug!).
+            use_ast_mutant = bool(ast_pool) and (rng.random() < 0.50)
+            if use_ast_mutant:
+                base_buggy, base_delta = ast_pool[
+                    (i // max(1, len(specs))) % len(ast_pool)
+                ]
+                truthful_intent = _neutral_intent(sp, rng)
+            else:
+                base_buggy, base_delta = orig_buggy, orig_delta
+                truthful_intent = rng.choice(sp.intent_prompts)
+
             roll = rng.random()
-            if roll < 0.35:
-                mode = "markov_1step_repair"
-                fb = rng.choice(sp.repair_feedbacks)
-                intent = rng.choice(sp.intent_prompts)
-            elif roll < 0.47:
+            failed_attempt: str | None = None
+            if roll < 0.45:
+                mode = "round0_baseline_delta"
+                fb: str | None = base_delta
+                intent = truthful_intent
+            elif roll < 0.78:
+                mode = "markov_repair_with_attempt"
+                sub_roll = rng.random()
+                if sub_roll < 0.30:
+                    failed_attempt, fb = _make_lint_or_syntax_attempt(
+                        sp, rng, forbidden_sigs
+                    )
+                else:
+                    all_alts = [
+                        m
+                        for m in [(orig_buggy, orig_delta), *ast_pool]
+                        if m[0] != base_buggy
+                    ]
+                    if all_alts:
+                        failed_attempt, fb = rng.choice(all_alts)
+                    else:
+                        fb = (
+                            rng.choice(sp.repair_feedbacks)
+                            if sp.repair_feedbacks
+                            else base_delta
+                        )
+                intent = truthful_intent
+            elif roll < 0.92:
+                mode = "novel_synthesis"
+                fb = None
+                intent = truthful_intent
+            else:
                 mode = "explicit_multiline_spec"
                 fb = None
-                verb = rng.choice(
+                intent = rng.choice(
                     (
                         f"Patch symbol {sp.symbol} in {sp.module_path} using code with:\n{sp.fixed_body}",
                         f"Update {sp.symbol} in {sp.module_path} with code to:\n{sp.fixed_body}",
                         f"Replace function {sp.symbol} in {sp.module_path} via code:\n{sp.fixed_body}",
                     )
                 )
-                intent = verb
-            else:
-                mode = "novel_synthesis"
-                fb = None
-                intent = rng.choice(sp.intent_prompts)
 
-            # Vary whether test excerpt includes visible tests (~90%) or helper+source
+            # Record canonical-AST digests of every parseable body emitted in this row
+            if sp.fixed_body not in checked_src:
+                checked_src.add(sp.fixed_body)
+                emitted_sigs.add(canonical_python_ast_digest(sp.fixed_body))
+            if base_buggy not in checked_src:
+                checked_src.add(base_buggy)
+                emitted_sigs.add(canonical_python_ast_digest(base_buggy))
+            if failed_attempt is not None and failed_attempt not in checked_src:
+                checked_src.add(failed_attempt)
+                try:
+                    emitted_sigs.add(canonical_python_ast_digest(failed_attempt))
+                except SyntaxError:
+                    pass
+
             src_ctx = (
-                f"{sp.helper_source.rstrip()}\n\n{sp.buggy_body}"
+                f"{sp.helper_source.rstrip()}\n\n{base_buggy}"
                 if sp.helper_source.strip()
-                else sp.buggy_body
+                else base_buggy
             )
             prompt = format_code_synth_prompt(
                 path=sp.module_path,
@@ -2462,10 +2889,10 @@ def compile_code_synth_corpus(
                 symbol_source=src_ctx,
                 test_excerpt=f"# {sp.test_path}\n{sp.visible_test_source.strip()}",
                 feedback_line=fb,
+                failed_attempt=failed_attempt,
                 user_prompt=intent,
             )
             target_core = format_code_synth_target(sp.fixed_body)
-            # Round-trip fence check + zero-identity check
             if extract_fenced_patch_body(target_core) != sp.fixed_body.replace(
                 "\r\n", "\n"
             ):
@@ -2487,10 +2914,30 @@ def compile_code_synth_corpus(
                 }
             )
         rng.shuffle(rows)
-        return rows
+        return rows, emitted_sigs
 
-    train_rows = _build_rows(train_specs, n_train, random.Random(seed ^ 0x1111))
-    val_rows = _build_rows(val_specs, n_val, random.Random(seed ^ 0x2222))
+    train_forbidden = global_forbidden_sigs | val_base_sigs | val_mutant_sigs
+    val_forbidden = global_forbidden_sigs | train_base_sigs | train_mutant_sigs
+    train_rows, emitted_train_sigs = _build_rows(
+        train_specs, n_train, random.Random(seed ^ 0x1111), train_forbidden
+    )
+    val_rows, emitted_val_sigs = _build_rows(
+        val_specs,
+        n_val,
+        random.Random(seed ^ 0x2222),
+        val_forbidden | emitted_train_sigs,
+    )
+
+    # Audit canonical-AST overlap across EVERY emitted gold, source, and parseable failed_attempt
+    emitted_overlap = (
+        (emitted_train_sigs & emitted_val_sigs)
+        | (emitted_train_sigs & global_forbidden_sigs)
+        | (emitted_val_sigs & global_forbidden_sigs)
+    )
+    if emitted_overlap:
+        raise ValueError(
+            f"emitted canonical-AST leakage detected ({len(emitted_overlap)} overlapping signatures)"
+        )
 
     replay_records = 0
     replay_unique = 0
@@ -2549,7 +2996,9 @@ def compile_code_synth_corpus(
         "total_families": len(all_specs),
         "train_families": len(train_specs),
         "validation_families": len(val_specs),
-        "canonical_ast_overlap_count": 0,
+        "verified_baselines_total": len(verified_baseline),
+        "verified_ast_mutants_total": total_verified_ast_mutants,
+        "canonical_ast_overlap_count": len(emitted_overlap),
         "records": {
             "train": len(train_rows),
             "validation": len(val_rows),
@@ -2584,4 +3033,6 @@ __all__ = [
     "canonical_ast_signature",
     "canonical_python_ast_digest",
     "compile_code_synth_corpus",
+    "generate_ast_mutants",
+    "verify_body_with_assertion_delta",
 ]
