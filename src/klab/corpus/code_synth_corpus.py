@@ -39,6 +39,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import random
 import sys
 from collections import Counter
@@ -1616,6 +1617,13 @@ _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
     *ALGORITHMIC_ARCHETYPE_BUILDERS,
 )
 
+_ALGO_ARCHETYPE_NAMES: frozenset[str] = frozenset(
+    name for name, _, _ in ALGORITHMIC_ARCHETYPE_BUILDERS
+)
+_CORE_ARCHETYPE_NAMES: frozenset[str] = frozenset(
+    name for name, _, _ in _FAMILY_BUILDERS if name not in _ALGO_ARCHETYPE_NAMES
+)
+
 # Total distinct procedural families = 377 variants across 78 archetypes (>= 64 required!).
 TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
 
@@ -2500,6 +2508,7 @@ def compile_code_synth_corpus(
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
+    core_family_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
     from klab.corpus.logic_compiler import (
@@ -2511,6 +2520,15 @@ def compile_code_synth_corpus(
         raise ValueError(f"examples must be >= 100, got {examples}")
     if not 0.05 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
+    if not (
+        isinstance(core_family_weight, (int, float))
+        and not isinstance(core_family_weight, bool)
+        and math.isfinite(float(core_family_weight))
+        and float(core_family_weight) > 0.0
+    ):
+        raise ValueError(
+            f"core_family_weight must be a finite positive number, got {core_family_weight!r}"
+        )
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     grouped_archetypes = _all_archetype_specs(seed)
@@ -2600,6 +2618,12 @@ def compile_code_synth_corpus(
     val_archetype_names = sorted(name for name, _ in val_arch_groups)
     val_specs = [sp for _name, variants in val_arch_groups for sp in variants]
     train_specs = [sp for _name, variants in train_arch_groups for sp in variants]
+    train_core_ids = {
+        sp.task_id
+        for name, variants in train_arch_groups
+        if name in _CORE_ARCHETYPE_NAMES
+        for sp in variants
+    }
 
     train_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in train_specs}
     val_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in val_specs}
@@ -2799,12 +2823,78 @@ def compile_code_synth_corpus(
         count: int,
         rng: random.Random,
         forbidden_sigs: set[str],
-    ) -> tuple[list[dict[str, Any]], set[str]]:
+        *,
+        core_ids: set[str] | None = None,
+        core_weight: float = 1.0,
+    ) -> tuple[list[dict[str, Any]], set[str], int]:
         rows: list[dict[str, Any]] = []
         emitted_sigs: set[str] = set()
         checked_src: set[str] = set()
-        for i in range(count):
-            sp = specs[i % len(specs)]
+        if core_ids and core_weight != 1.0:
+            # Deterministic water-filling quota allocation: compute exact proportional
+            # shares count * w_i / sum(w), clamping any spec below 1 to quota=1 when
+            # count >= len(specs) and redistributing the remaining budget proportionally
+            # among unclamped specs via largest-remainder. Keeps 100% spec coverage
+            # while hitting the exact requested weight ratio whenever feasible.
+            raw_weights = [
+                float(core_weight) if sp.task_id in core_ids else 1.0 for sp in specs
+            ]
+            n_specs = len(specs)
+            quotas = [0] * n_specs
+            if count >= n_specs:
+                unclamped = list(range(n_specs))
+                rem_budget = count
+                while unclamped:
+                    w_sum = sum(raw_weights[i] for i in unclamped)
+                    to_clamp = [
+                        i
+                        for i in unclamped
+                        if rem_budget * (raw_weights[i] / w_sum) < 1.0
+                    ]
+                    if not to_clamp:
+                        break
+                    for i in to_clamp:
+                        quotas[i] = 1
+                    rem_budget -= len(to_clamp)
+                    clamp_set = set(to_clamp)
+                    unclamped = [i for i in unclamped if i not in clamp_set]
+                if unclamped and rem_budget > 0:
+                    w_sum = sum(raw_weights[i] for i in unclamped)
+                    exact = {
+                        i: rem_budget * (raw_weights[i] / w_sum) for i in unclamped
+                    }
+                    for i in unclamped:
+                        quotas[i] = math.floor(exact[i])
+                    leftover = rem_budget - sum(quotas[i] for i in unclamped)
+                    order = sorted(
+                        unclamped,
+                        key=lambda idx: (exact[idx] - quotas[idx], -idx),
+                        reverse=True,
+                    )
+                    for idx in order[:leftover]:
+                        quotas[idx] += 1
+            else:
+                total_w = sum(raw_weights)
+                exact_list = [count * (w / total_w) for w in raw_weights]
+                quotas = [math.floor(x) for x in exact_list]
+                leftover = count - sum(quotas)
+                order = sorted(
+                    range(n_specs),
+                    key=lambda idx: (exact_list[idx] - quotas[idx], -idx),
+                    reverse=True,
+                )
+                for idx in order[:leftover]:
+                    quotas[idx] += 1
+            chosen_specs = [
+                sp for sp, q in zip(specs, quotas, strict=True) for _ in range(q)
+            ]
+            rng.shuffle(chosen_specs)
+        else:
+            chosen_specs = [specs[i % len(specs)] for i in range(count)]
+        core_row_count = (
+            sum(1 for sp in chosen_specs if sp.task_id in core_ids) if core_ids else 0
+        )
+        for i, sp in enumerate(chosen_specs):
             orig_buggy, orig_delta = verified_baseline[sp.task_id]
             ast_pool = verified_ast_mutants[sp.task_id]
 
@@ -2914,19 +3004,25 @@ def compile_code_synth_corpus(
                 }
             )
         rng.shuffle(rows)
-        return rows, emitted_sigs
+        return rows, emitted_sigs, core_row_count
 
     train_forbidden = global_forbidden_sigs | val_base_sigs | val_mutant_sigs
     val_forbidden = global_forbidden_sigs | train_base_sigs | train_mutant_sigs
-    train_rows, emitted_train_sigs = _build_rows(
-        train_specs, n_train, random.Random(seed ^ 0x1111), train_forbidden
+    train_rows, emitted_train_sigs, core_train_rows = _build_rows(
+        train_specs,
+        n_train,
+        random.Random(seed ^ 0x1111),
+        train_forbidden,
+        core_ids=train_core_ids,
+        core_weight=float(core_family_weight),
     )
-    val_rows, emitted_val_sigs = _build_rows(
+    val_rows, emitted_val_sigs, _ = _build_rows(
         val_specs,
         n_val,
         random.Random(seed ^ 0x2222),
         val_forbidden | emitted_train_sigs,
     )
+    realized_core_train_share = round(core_train_rows / max(1, len(train_rows)), 6)
 
     # Audit canonical-AST overlap across EVERY emitted gold, source, and parseable failed_attempt
     emitted_overlap = (
@@ -2998,6 +3094,8 @@ def compile_code_synth_corpus(
         "validation_families": len(val_specs),
         "verified_baselines_total": len(verified_baseline),
         "verified_ast_mutants_total": total_verified_ast_mutants,
+        "core_family_weight": float(core_family_weight),
+        "realized_core_train_share": realized_core_train_share,
         "canonical_ast_overlap_count": len(emitted_overlap),
         "records": {
             "train": len(train_rows),
